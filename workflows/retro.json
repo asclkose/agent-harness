@@ -1,0 +1,57 @@
+{
+  "name": "retro",
+  "description": "After work: extract what was learned, record it dated, and ingrain it at the most durable layer that can hold it.",
+  "when": "End of a task, after an incident, after a surprise, or when a mistake was corrected. Run it before the context is lost - a lesson you cannot reproduce is folklore.",
+  "writes_code": true,
+  "phases": [
+    {
+      "id": "gather",
+      "do": "Collect what actually happened from evidence, not memory: `git log` for the range, `.review/` evidence dirs, `{bin}/wf log` for the run, failing-then-passing test output, and the session transcript. List every surprise, correction, and dead end - including the ones that turned out to be nothing.",
+      "gate": false
+    },
+    {
+      "id": "reproduce",
+      "do": "For each candidate lesson, reproduce the failure or confirm the fact. A lesson from an unreproduced failure is folklore and must be dropped or marked UNVERIFIED. This is the gate that keeps the ledger trustworthy.",
+      "loop": {
+        "max_iterations": 2,
+        "until": "every candidate lesson is either reproduced, cited to concrete evidence, or dropped"
+      },
+      "gate": true
+    },
+    {
+      "id": "record",
+      "do": "For each surviving lesson: `{bin}/activity learn --title ... --why ... --apply ... --scope ... --ref ...`. The `why` is what was confusing or what broke; the `apply` is what to do differently next time. Write the CLASS, not the instance - 'this one skill's description was mismeasured' is weak; 'descriptions must be parsed as YAML including block scalars' is the lesson. Also `{bin}/activity log --kind change` every code change from this task with its why, how, and verification.",
+      "gate": false
+    },
+    {
+      "id": "ingrain",
+      "do": "Push each lesson as far right on the durability ladder as it will go: note -> doc -> rubric -> test -> tool. A tool check runs on every invocation; a note needs someone to remember. Actually write the check or the assertion, then `{bin}/activity promote L-NNNN --to test --ref <where>`. A lesson left as a note is a lesson you will relearn.",
+      "loop": {
+        "max_iterations": 3,
+        "until": "every lesson is either promoted past `note`, or has a written reason why it cannot be mechanised"
+      },
+      "gate": true
+    },
+    {
+      "id": "cascade",
+      "gate": true,
+      "do": "Push what generalises upward and outward. `{bin}/activity cascade` to see which local learnings are durable AND general; `{bin}/activity cascade --apply` copies them to the global store (a COPY - the local file stays as the record of where it was learned). Then `{bin}/activity ingrain` writes the durable global ones plus stated preferences into the global memory file, which is the only way a future session in a DIFFERENT project learns them without invoking anything. `ingrain` refuses to blow the file's line budget; lower --max-items rather than raising the budget."
+    },
+    {
+      "id": "negatives",
+      "do": "Record the negative results too - suspicions that were investigated and disproved. Without them the next person re-litigates the question, or worse, 'fixes' a non-bug. Log them as kind=note with the evidence that disproved them.",
+      "gate": false
+    },
+    {
+      "id": "index",
+      "do": "`{bin}/activity views` to regenerate the per-directory ACTIVITY.md files and activity/INDEX.md, then `{bin}/activity digest` for today. Append the run summary to tests/eval/BASELINE.md if a suite number changed.",
+      "gate": false
+    },
+    {
+      "id": "verify",
+      "do": "Run `{bin}/activity catchup --since <task start> --full` and read it as if you knew nothing. Can you tell what happened, why, how, and what was learned? Anything missing means the entry was underspecified - go back and fix it. Then confirm `{bin}/activity stats` shows 100% fidelity (every change entry carries both why and how).",
+      "gate": true
+    }
+  ],
+  "on_exhausted": "Report the lessons that could not be reproduced or could not be mechanised, with the reason for each. Do not record an unreproduced lesson as fact, and do not claim a lesson is ingrained when only a note was written."
+}

@@ -1,0 +1,103 @@
+# agentic-workflow starship prompt
+# Optimized for many parallel agent panes: you must be able to tell at a glance
+# WHICH repo, WHICH branch, and WHETHER it is dirty — without running a command.
+# Two lines so long paths never squeeze out the git state.
+
+add_newline = true
+command_timeout = 800
+
+format = """
+[](fg:#7aa2f7)$directory$git_branch$git_state$git_status$python$nodejs$rust$golang\
+$cmd_duration$jobs
+$character"""
+
+right_format = "$time"
+
+[character]
+success_symbol = "[❯](bold #9ece6a)"
+error_symbol = "[❯](bold #f7768e)"
+vicmd_symbol = "[❮](bold #e0af68)"
+
+[directory]
+style = "bold #7aa2f7"
+truncation_length = 3
+truncate_to_repo = true
+truncation_symbol = "…/"
+format = "[$path]($style)[$read_only]($read_only_style) "
+read_only = " ro"
+read_only_style = "#f7768e"
+
+[git_branch]
+symbol = " "
+style = "#bb9af7"
+format = "[$symbol$branch]($style) "
+truncation_length = 28
+truncation_symbol = "…"
+
+[git_state]
+style = "#e0af68"
+format = "\\([$state( $progress_current/$progress_total)]($style)\\) "
+
+# Dirty state is the single most important signal when several agents are live.
+[git_status]
+style = "#e0af68"
+format = "[$all_status$ahead_behind]($style) "
+conflicted = "conflict "
+ahead = "⇡${count} "
+behind = "⇣${count} "
+diverged = "⇕⇡${ahead_count}⇣${behind_count} "
+untracked = "?${count} "
+stashed = "*${count} "
+modified = "!${count} "
+staged = "+${count} "
+renamed = "»${count} "
+deleted = "✘${count} "
+
+[cmd_duration]
+min_time = 3000
+style = "#9aa3b2"
+format = "[$duration]($style) "
+
+[jobs]
+style = "#e0af68"
+format = "[$symbol$number]($style) "
+symbol = "bg:"
+number_threshold = 1
+
+[time]
+disabled = false
+style = "#565f89"
+format = "[$time]($style)"
+time_format = "%H:%M"
+
+[python]
+style = "#9ece6a"
+format = "[${symbol}${version}]($style) "
+symbol = "py "
+detect_files = ["pyproject.toml", "requirements.txt", "setup.py", ".python-version"]
+
+[nodejs]
+style = "#9ece6a"
+format = "[${symbol}${version}]($style) "
+symbol = "node "
+detect_files = ["package.json", ".nvmrc"]
+
+[rust]
+style = "#e0af68"
+format = "[${symbol}${version}]($style) "
+symbol = "rs "
+
+[golang]
+style = "#7dcfff"
+format = "[${symbol}${version}]($style) "
+symbol = "go "
+
+# Noise off: these rarely change a decision and cost prompt latency.
+[aws]
+disabled = true
+[gcloud]
+disabled = true
+[package]
+disabled = true
+[docker_context]
+disabled = true

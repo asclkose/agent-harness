@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+"""context-pack - the harness, the workflows and the work context, as one startup injection.
+
+Why it exists (the user, 2026-11-03): "always get full context on the agent harness, on my
+workflows, and all other work context every session, every time, before answering me".
+Asking the model to read files is an instruction it can skip; this repo's rule is that anything
+which must be true is mechanism. So agents inject this at session start:
+  - Pi:          pi/harness-context.ts (system-prompt section), loaded from ~/.pi/agent/extensions/
+  - Claude Code: claude/hooks/context-pack.sh, one SessionStart hook per part
+
+Claude Code caps each hook's output at 10,000 characters (a longer output becomes a 2 KB preview
+the model rarely opens), so `--part N --parts K` prints one chunk, split on line boundaries and
+measured in UTF-16 units as Claude Code counts them. The K hooks run in parallel; with
+`--session ID` the first one builds the pack into a per-session snapshot under a lock and the
+others split that same snapshot, so the parts always agree even if a file changes mid-startup.
+
+  context-pack                                  whole pack
+  context-pack --json                           sections + the files each is built from (Pi)
+  context-pack --part 2 --parts 14 --session S  one chunk for one Claude Code SessionStart hook
+  context-pack --changed SESSION_ID             note naming sources edited since that session's pack
+  context-pack --stats                          sizes per section, no content
+  context-pack --cwd DIR                        describe the session started in DIR (default: $PWD)
+
+Since 2026-11-04 the big sources load as generated short views (TODO.md: opening + newest note per
+item); the files themselves are never shortened. Reads only, except under $XDG_CACHE_HOME/agent-harness/:
+the latest whole pack, per-session snapshots and their change records (kept 7 days). Exit 0 always. A broken source or section becomes a
+visible "[unavailable: ...]" line, never a silent gap and never the loss of the other sections.
+"""
+from __future__ import print_function
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+R = os.path.dirname(HERE)  # harness root
+WS = os.environ.get("HARNESS_WORKSPACE") or os.path.dirname(R)
+CONFIG = os.environ.get("HARNESS_CONFIG", os.path.join(WS, "harness.config.json"))
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agent-harness")
+SECTION_CAP = 16000  # one runaway file must not crowd out the rest
+TODO_CAP = 30000     # the TODO short view; measured 9.3K on 2026-11-04 (the full open items were 23.7K)
+BUDGET_S = 20.0      # all subprocesses together; the Claude Code hook timeout is 30 s
+DEADLINE = time.time() + BUDGET_S
+MIN_PART = 1000
+
+
+def u16(s):
+    """Length as Claude Code measures it (JS string length = UTF-16 code units)."""
+    return len(s.encode("utf-16-le")) // 2
+
+
+def config():
+    try:
+        with open(CONFIG, errors="replace") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as ex:
+        # a config that exists but cannot be used is a failure to report, not "no work context"
+        return {"_invalid": "%s: %s" % (type(ex).__name__, ex)}
+    return cfg if isinstance(cfg, dict) else {"_invalid": "top level is %s, not an object" % type(cfg).__name__}
+
+
+def work_root(cfg):
+    root = cfg.get("activity_root")
+    root = os.path.expanduser(root if isinstance(root, str) and root else "workcontext")
+    return os.path.normpath(os.path.join(WS, root))  # the config stores it relative to the workspace
+
+
+def work_configured(cfg, work):
+    """Whether this workspace has a work context at all. A fresh clone has none, and its pack must not
+    raise five `[unavailable]` alarms for files nobody set up (2026-11-04). A configured `activity_root`
+    whose files are missing is still a real failure, so that case stays loud."""
+    if cfg.get("_invalid"):
+        return True
+    root = cfg.get("activity_root")
+    return (isinstance(root, str) and bool(root.strip())) or os.path.isdir(work)
+
+
+def read_optional(path, absent):
+    """A file that a fresh workspace legitimately lacks (personal memory): `absent` when missing,
+    the usual `[unavailable]` when it exists but cannot be read."""
+    if not os.path.lexists(path):
+        return absent
+    return read(path)
+
+
+def read(path):
+    if os.path.exists(path) and not os.path.isfile(path) and not os.path.isdir(path):
+        return "[unavailable: %s is not a regular file]" % path  # a FIFO would block the whole pack
+    try:
+        with open(path, errors="replace") as f:  # one bad byte must not cost the whole pack
+            return f.read().strip()
+    except OSError as e:
+        return "[unavailable: %s (%s)]" % (path, e.strerror)
+
+
+def via_interpreter(cmd):
+    """Native Windows cannot exec a shebang script (WinError 193), so name its interpreter: bash
+    for a bash script, this Python for a python one. Elsewhere the kernel reads the shebang."""
+    if os.name != "nt" or not cmd or not os.path.isfile(cmd[0]):
+        return cmd
+    try:
+        with open(cmd[0], "rb") as f:
+            first = f.readline().decode("utf-8", "replace")
+    except OSError:
+        return cmd
+    if not first.startswith("#!"):
+        return cmd
+    if "python" in first:
+        return [sys.executable] + list(cmd)
+    if "bash" in first or first.rstrip().endswith("/sh"):
+        return ["bash"] + list(cmd)
+    return cmd
+
+
+def run(cmd, cwd=None, env=None, empty=None, ok_codes=(0,)):
+    cmd = via_interpreter(cmd)
+    e = dict(os.environ)
+    e.update(env or {})
+    left = DEADLINE - time.time()
+    if left < 1:
+        return "[unavailable: %s skipped, context-pack's %ds budget is spent]" % (" ".join(cmd), BUDGET_S)
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           encoding="utf-8", errors="replace", timeout=min(8.0, left))
+        out = p.stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError) as ex:
+        return "[unavailable: %s (%s)]" % (" ".join(cmd), ex)
+    if not out and empty is not None and p.returncode in ok_codes:
+        return empty
+    if not out:
+        return "[unavailable: %s printed nothing (exit %s)]" % (" ".join(cmd), p.returncode)
+    return out
+
+
+def rel(path):
+    """Workspace-relative when inside the workspace, absolute otherwise (a relative path to an
+    outside repo would be wrong from that repo's own cwd)."""
+    r = os.path.relpath(path, WS)
+    return path if r.startswith("..") else r
+
+
+def text_of(v):
+    return v if isinstance(v, str) else json.dumps(v) if v is not None else ""
+
+
+def recent_activity(root, n, why=False):
+    """The newest n entries, newest first, one line each (the why is in the log). Plain `catchup`
+    is oldest-first, so a head would show the oldest work of the window instead of the latest."""
+    cmd = [os.path.join(HERE, "activity"), "catchup", "--days", "14", "--json"]
+    raw = run(cmd, cwd=root, env={"ACTIVITY_ROOT": root})
+    if raw.startswith("Nothing recorded"):  # an empty log answers in prose, not JSON
+        return "(nothing logged yet)"
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw if raw.startswith("[unavailable") else "[unavailable: %s returned non-JSON]" % " ".join(cmd)
+    entries = data.get("entries") if isinstance(data, dict) else None
+    entries = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+    if not entries:
+        return "(nothing logged in the last 14 days)"
+    rows = []
+    for e in reversed(entries[-n:]):
+        why = " ".join(text_of(e.get("why")).split()) if why else ""
+        rows.append("- %s %s %s [%s]: %s%s" % (
+            text_of(e.get("id")), text_of(e.get("ts"))[:10], text_of(e.get("kind")),
+            text_of(e.get("scope")) or "-", text_of(e.get("summary")),
+            ("\n  why: " + why[:240] + ("..." if len(why) > 240 else "")) if why else ""))
+    rows.append("(%d entries in 14 days; newest %d shown. Full: `ACTIVITY_ROOT=%s activity catchup`; search: `activity search <q>`.)"
+                % (len(entries), min(n, len(entries)), rel(root)))
+    return "\n".join(rows)
+
+
+def strip_frontmatter(text):
+    return re.sub(r"\A---\n.*?\n---\n", "", text, count=1, flags=re.S).strip()
+
+
+def without_section(text, heading):
+    """Drop one `## heading` section (to the next `## `). The file itself is untouched."""
+    out, skipping = [], False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            skipping = line[3:].strip().lower().startswith(heading.lower())
+            if skipping:
+                out.append("%s\n[omitted here: read the file for it]" % line)
+                continue
+        if not skipping:
+            out.append(line)
+    return "\n".join(out)
+
+
+def frontmatter(path):
+    try:
+        with open(path, errors="replace") as f:
+            head = f.read(4000)
+    except OSError:
+        return {}
+    m = re.match(r"\A---\n(.*?)\n---\n", head, re.S)
+    if not m:
+        return {}
+    fm = {}
+    for line in m.group(1).splitlines():
+        k, _, v = line.partition(":")
+        if v:
+            fm[k.strip()] = v.strip()
+    return fm
+
+
+def listable(d):
+    if not os.path.isdir(d) or not os.access(d, os.R_OK | os.X_OK):
+        return "[unavailable: cannot list %s]" % d
+    return None
+
+
+def workflows():
+    d = os.path.join(R, "workflows")
+    bad = listable(d)
+    if bad:
+        return bad
+    rows = []
+    for p in sorted(glob.glob(os.path.join(d, "*.json"))):
+        name = os.path.basename(p)[:-5]
+        try:
+            with open(p, errors="replace") as f:
+                w = json.load(f)
+            if not isinstance(w, dict):
+                raise ValueError("not an object")
+            when = w.get("when")
+            when = when if isinstance(when, str) else "; ".join(text_of(x) for x in when) if isinstance(when, list) else "-"
+            desc = text_of(w.get("description")).split(". ")[0].rstrip(".")
+            rows.append("- **%s**: %s. When: %s" % (text_of(w.get("name")) or name, clip(desc, 140), clip(when or "-", 170)))
+        except (OSError, ValueError) as ex:
+            rows.append("- %s: [unavailable: %s]" % (name, ex))
+    rows.append("Phases and full definition: `wf show <name>`; phase guidance: `wf next` once started.")
+    return "\n".join(rows)
+
+
+def global_learnings():
+    d = os.path.join(R, "activity", "global", "learnings")
+    if not os.path.lexists(d):
+        return "(no global learnings yet: `activity learn --global` records one)"
+    bad = listable(d)
+    if bad:
+        return bad
+    rows = []
+    for p in sorted(glob.glob(os.path.join(d, "G-*.md"))):
+        if not os.access(p, os.R_OK):
+            rows.append("- [unavailable: %s unreadable]" % p)
+            continue
+        fm = frontmatter(p)
+        rows.append("- %s %s" % (fm.get("id", os.path.basename(p)[:6]), fm.get("title", os.path.basename(p))))
+    if not rows:
+        return "(no global learnings yet)"
+    return ("Titles only. When one bears on the task, read its file (`G-<id>-*.md` here) for the case and "
+            "'How to apply it'; the ones ingrained in the standing rules are already in full above.\n" + "\n".join(rows))
+
+
+LINK = re.compile(r"\[([^\]]*)\]\((?:[^()\s]|\([^()\s]*\))*\)")  # one level of () in a URL
+DATE = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
+DUE = re.compile(r"\bdue:? (20\d\d-\d\d-\d\d)")
+# words that mark a date as when an update happened (vs. a target or a deadline)
+STAMP_WORDS = ("as of", "update", "superseded", "resolved", "replied", "done", "opened", "started",
+               "merged", "booked", "asked", "sent", "checked", "posted", "eod")
+
+
+def plain(s):
+    """Markdown links to their text, bold off: the URLs are in the file, the gist is what loads."""
+    return LINK.sub(r"\1", s).replace("**", "")
+
+
+def clip(s, n):
+    s = " ".join(s.split())
+    if len(s) <= n:
+        return s
+    cut = s[:n]
+    return (cut.rsplit(" ", 1)[0] if " " in cut[n // 2:] else cut) + "..."
+
+
+# (head, latest-update) lengths per TODO section (latest = newest_note(): the most recently stamped past date); was: the last ` · ` segment
+TODO_VIEW = {"now": (200, 170), "waiting": (140, 140)}
+TODO_VIEW_DEFAULT = (130, 0)
+
+
+def newest_note(body, today):
+    """The piece of an item carrying its most recent past date: updates are dated, and appended
+    asides (a source arrow, a 'Sam said' note) are often older than the status they follow.
+    Undated items fall back to the last ' · ' segment. A heuristic over free text; the view's
+    header says so and points at the file."""
+    text = plain(body)
+    best = {True: (None, ""), False: (None, "")}  # stamped / any date -> (piece, date)
+    for piece in re.split(r" · | ← |(?<=\.)\s+", text):
+        scan = DUE.sub("due", piece)  # a due date is a deadline, not when something happened
+        for m in DATE.finditer(scan):
+            d = m.group(1)
+            if d > today:
+                continue  # a future date is a plan, not an update
+            pre = scan[max(0, m.start() - 25):m.start()].lower()
+            if re.search(r"\b(through|until|by|before|target|deadline|after|from|planned|eta)\b|~", pre):
+                continue  # a window or target date is a plan, not an update, in either pool
+            stamped = m.start() < 40 or any(k in pre for k in STAMP_WORDS)
+            for kind in ((True, False) if stamped else (False,)):
+                if d >= best[kind][1]:
+                    best[kind] = (piece.strip(), d)
+    best = best[True][0] or best[False][0]
+    if best is None:
+        segs = text.split(" · ")
+        best = segs[-1].split(" ← ")[0].strip() if len(segs) > 1 else None
+    return best
+
+
+def todo_item(line, head_n, tail_n, today):
+    body = re.sub(r"^\s*[-*]\s+", "", line).strip()
+    dues = DUE.findall(body)  # the last mention wins: a moved date is written after the original
+    out = clip(plain(body.split(" · ")[0].split(" ← ")[0]), head_n)
+    latest = newest_note(body, today) if tail_n else None
+    # skip only when the whole note already shows; one that starts in the clipped head but runs
+    # past it carries the part the head cut off
+    if latest and clip(latest, tail_n).rstrip(".") not in out:
+        out += " >> latest: " + clip(latest, tail_n)
+    if dues and "due: %s" % dues[-1] not in out:
+        out += " (due: %s)" % dues[-1]
+    return "- " + out
+
+
+def todo_short(text):
+    """A generated short view of TODO.md. The file keeps every word (never compact); this is the
+    extra layer that loads, and it names the file for everything it leaves out."""
+    if text.startswith("[unavailable"):
+        return text
+    today = (os.environ.get("CONTEXT_PACK_NOW") or "")[:10]
+    today = today if DATE.match(today) else dt.date.today().isoformat()
+    out, notes, ticked, section = [], 0, 0, ""
+    for line in text.split("\n"):  # not splitlines(): U+2028 and friends would cut an item in two
+        line = line.rstrip("\r")
+        if line.startswith("## "):
+            section = line[3:].strip().lower()
+            out.append(line + ("\n[omitted here: read the file]" if section.startswith("done") else ""))
+            continue
+        if section.startswith("done"):
+            continue
+        box = re.match(r"^\s*[-*]\s+\[([ xX])\]", line)
+        if box and box.group(1) in "xX":
+            ticked += 1
+        elif box:
+            key = next((k for k in TODO_VIEW if section.startswith(k)), None)
+            out.append(todo_item(line, *TODO_VIEW.get(key, TODO_VIEW_DEFAULT), today=today))
+        elif line.startswith("- ") and section.startswith("recurring"):
+            out.append("- " + clip(plain(line[2:].split(" ← ")[0]), 200))
+        elif line.strip():
+            notes += 1
+    return ("Short view (generated): each open item's opening, then `>> latest:` its most recently dated note "
+            "(a heuristic) and the last due date mentioned. History, "
+            "links, sources and %d loose note lines + %d ticked items are only in the file: **read TODO.md before "
+            "acting on, reporting the status of, or editing any item.**\n" % (notes, ticked)) + "\n".join(out)
+
+
+def brief_short(text):
+    """The brief minus its 'Latest activity' lines, which the activity sections already carry."""
+    return re.sub(r"### Latest activity\n(?:- .*\n?)*\n?", "", text)
+
+
+def projects(work):
+    rows = []
+    for p in sorted(glob.glob(os.path.join(work, "Work", "1-projects", "*", "README.md"))):
+        fm = frontmatter(p)
+        rows.append("- `%s` [%s, updated %s]: %s" % (rel(p), fm.get("status", "?"), fm.get("updated", "?"),
+                                                    fm.get("summary", "(no summary)")))
+    return "\n".join(rows) or "[no project READMEs found]"
+
+
+def repo_context(cwd, cfg, work):
+    """When the session started inside some other repo, name its rules and its memory."""
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd)
+    if top.startswith("[unavailable"):
+        return None
+    real = os.path.realpath(top)
+    if real in (os.path.realpath(R), os.path.realpath(work), os.path.realpath(WS)):
+        return None
+    lines = ["Session started in `%s` (git top-level `%s`)." % (cwd, top)]
+    rules = [n for n in ("CLAUDE.md", "AGENTS.md") if os.path.exists(os.path.join(top, n))]
+    lines.append("Its own rules: %s. Read them before editing here; they override defaults." %
+                 (", ".join("`%s/%s`" % (top, n) for n in rules) or "none at the top level"))
+    repos = cfg.get("repos") if isinstance(cfg.get("repos"), dict) else {}
+    for name, repo in repos.items():
+        if not isinstance(repo, dict) or not isinstance(repo.get("path"), str):
+            continue
+        if os.path.realpath(os.path.expanduser(repo["path"])) in (real, os.path.dirname(real)):
+            lines.append("This is configured repo `%s`: code changes go in a worktree made with `%s`, never the checkout." %
+                         (name, text_of(repo.get("worktree")) or "wt <branch>"))
+    if os.path.exists(os.path.join(top, "activity", "log.jsonl")):
+        lines.append("Recent activity here:\n" + recent_activity(top, 10))
+    return "\n".join(lines)
+
+
+def cap(body, limit, src):
+    if len(body) <= limit:
+        return body
+    cut = body[:limit]
+    if "\n" in cut[limit // 2:]:  # prefer a line break, unless that would drop most of the text
+        cut = cut.rsplit("\n", 1)[0]
+    return cut + "\n[... truncated at %d chars: read `%s` now]" % (limit, src)
+
+
+def build(cwd):
+    cfg = config()
+    work = work_root(cfg)
+    wd = os.path.join(work, "Work")
+    has_work = work_configured(cfg, work)
+    # CONTEXT_PACK_NOW pins the stamp so tests can compare two runs byte for byte.
+    stamp = os.environ.get("CONTEXT_PACK_NOW") or dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+
+    rules = (
+        "This was built automatically (%s) by `agent-harness/bin/context-pack`; "
+        "nobody had to ask for it. Workspace: `%s`. Paths below are relative to it.\n"
+        + ("1. **Work asks** (the job, projects, PRs, tickets, reviews, people, meetings, tasks, career, "
+           "learning): before answering, read the topic's home file (Work rules below: 'One home per fact', "
+           "and the project index), and check live sources (Linear, GitHub, Slack, Calendar) when status matters. "
+           "This pack is a snapshot; a file edited after %s wins. Say when an answer rests only on this snapshot.\n"
+           if has_work else
+           "1. No work context is configured here, so this pack carries the harness only. "
+           "This pack is a snapshot; a file edited after %s wins.\n") +
+        "2. **Before any research or edits:** pick a workflow, judge your own time range from `wf past` (past runs; wf computes none) and give it with the tier, `wf start --estimate` it "
+        "(harness brief, step 1), and follow `wf next`. **Subagents** (spawned by another agent for a sub-task) "
+        "use this context but never `wf start`, `wf pass` or `activity log`: the parent owns the run.\n"
+        "3. Files named here but not inlined (docs/, skills, project READMEs, the team playbook) are read on "
+        "demand; never claim to know their content without reading them.\n"
+        "4. If a section says `[unavailable: ...]`, tell the user at once: the context is incomplete.\n"
+        "5. Sources edited mid-session: Pi rebuilds the changed sections by itself; Claude Code adds a "
+        "`[context-pack] changed` note to the prompt instead: re-read the files it names before relying on them."
+    ) % (stamp, WS, stamp)
+
+    def wd_(*p):
+        return os.path.join(wd, *p)
+
+    # (key, title, source label, builder). The key names the section for Pi and for change notices.
+    sections = [
+        ("how", "How to use this context", None, lambda: rules),
+        ("brief", "Harness brief", "agent-harness/bin/brief",
+         lambda: brief_short(run([os.path.join(HERE, "brief")], cwd=WS))),
+        ("rules", "Harness standing rules", "agent-harness/claude/AGENTS.md",
+         lambda: strip_frontmatter(read(os.path.join(R, "claude", "AGENTS.md")))),
+        ("ingrained", "Ingrained learnings and stated preferences", "agent-harness/activity/global/INGRAINED.md",
+         lambda: read_optional(os.path.join(R, "activity", "global", "INGRAINED.md"), None)),
+        ("preferences", "Stated preferences (global)", "agent-harness/activity/global/PREFERENCES.md",
+         lambda: read_optional(os.path.join(R, "activity", "global", "PREFERENCES.md"),
+                               "(no stated preferences yet: `activity pref` records one)")),
+        ("learnings", "Global learnings", "agent-harness/activity/global/learnings/", global_learnings),
+        ("workflows", "Workflows", "agent-harness/workflows/*.json", workflows),
+        ("nudges", "Workflow nudges", "agent-harness/bin/wf-route --session-start",
+         lambda: run([os.path.join(HERE, "wf-route"), "--session-start"], cwd=WS, empty="(none)")),
+        ("harness_activity", "Harness recent activity", "activity catchup (harness)", lambda: recent_activity(R, 5)),
+    ]
+    work_sections = [
+        ("work_rules", "Work rules", rel(wd_("AGENTS.md")),
+         lambda: read(os.path.join(work, "AGENTS.md")) + "\n\n" +
+         read(wd_("AGENTS.md")).replace("@NOW.md", "(NOW.md is the next section)")),
+        ("now", "NOW (current focus)", rel(wd_("NOW.md")), lambda: read(wd_("NOW.md"))),
+        ("todo", "TODO (open items, short view)", rel(wd_("TODO.md")), lambda: todo_short(read(wd_("TODO.md")))),
+        ("projects", "Project index (read the README before answering about a project)",
+         rel(wd_("1-projects")), lambda: projects(work)),
+        ("work_activity", "Work recent activity", "activity catchup (workcontext)", lambda: recent_activity(work, 12)),
+    ]
+    no_work = [("work", "Work context", None, lambda: (
+        "None configured for this workspace, so the work sections (rules, NOW, TODO, projects, activity) "
+        "are left out. To add them, set `activity_root` in `%s` (start from "
+        "`agent-harness/harness.config.example.json`)." % rel(CONFIG)))]
+    if cfg.get("_invalid"):
+        sections.append(("config", "Workspace config", rel(CONFIG),
+                         lambda: "[unavailable: %s cannot be used (%s); work sections below may be missing]"
+                         % (rel(CONFIG), cfg["_invalid"])))
+    sections += (work_sections if has_work else no_work) + [
+        ("repo", "This session's repository", None, lambda: repo_context(cwd, cfg, work)),
+    ]
+
+    header = "# Harness + work context pack (auto-loaded %s)" % stamp
+    blocks, stats = [], []
+    for key, title, src, make in sections:
+        try:  # each section stands alone: a bug or bad file in one never costs the others
+            body = make()
+        except Exception as ex:
+            body = "[unavailable: building this section failed: %s: %s]" % (type(ex).__name__, ex)
+        if body is None:
+            continue
+        body = cap(body.strip(), TODO_CAP if key == "todo" else SECTION_CAP, src)
+        blocks.append((key, title, "## %s" % title + ("  (source: `%s`)" % src if src else "") + "\n" + body))
+        stats.append((title, len(body)))
+    end = "## End of context pack\nSources above are the truth; re-read any of them when a detail matters."
+    text = "\n\n".join([header] + [b[2] for b in blocks] + [end]) + "\n"
+    return text, stats, {"stamp": stamp, "header": header, "end": end,
+                         "sections": [{"key": k, "title": t, "text": x} for k, t, x in blocks]}
+
+
+def watched(cfg, cwd=None):
+    """Files (and directories, whose mtime moves when a file is added or removed) each section is
+    built from, keyed by path -> section keys. Activity logs are left out on purpose: the agent
+    appends to them all session, and a notice per log line would be noise."""
+    work = work_root(cfg)
+    wd = os.path.join(work, "Work")
+    learn = os.path.join(R, "activity", "global", "learnings")
+    flows = os.path.join(R, "workflows")
+    projs = os.path.join(wd, "1-projects")
+    w = {}
+
+    def add(key, *paths):
+        for p in paths:
+            w.setdefault(p, [])
+            if key not in w[p]:
+                w[p].append(key)
+
+    add("brief", CONFIG)
+    add("rules", os.path.join(R, "claude", "AGENTS.md"))
+    add("ingrained", os.path.join(R, "activity", "global", "INGRAINED.md"))
+    add("preferences", os.path.join(R, "activity", "global", "PREFERENCES.md"))
+    add("learnings", learn, *glob.glob(os.path.join(learn, "G-*.md")))
+    add("workflows", flows, *glob.glob(os.path.join(flows, "*.json")))
+    add("work_rules", os.path.join(work, "AGENTS.md"), os.path.join(wd, "AGENTS.md"))
+    add("now", os.path.join(wd, "NOW.md"))
+    add("todo", os.path.join(wd, "TODO.md"))
+    add("projects", projs, *glob.glob(os.path.join(projs, "*", "README.md")))
+    return w
+
+
+KEY_TITLES = {"brief": "Harness brief", "rules": "Harness standing rules",
+              "ingrained": "Ingrained learnings and stated preferences", "preferences": "Stated preferences",
+              "learnings": "Global learnings", "workflows": "Workflows", "work_rules": "Work rules",
+              "now": "NOW", "todo": "TODO", "projects": "Project index"}
+
+
+def safe_name(s):
+    """A file-name-safe key with no '-' (the snapshot name is `<sid>-<source>.md`, so the two
+    must stay separable). Long or mangled ids get a hash suffix so distinct ids never collide."""
+    import hashlib
+    clean = re.sub(r"[^A-Za-z0-9_.]", "_", s)
+    if clean != s or len(clean) > 80:
+        clean = clean[:60] + "_" + hashlib.sha1(s.encode("utf-8", "replace")).hexdigest()[:16]
+    return clean or "unknown"
+
+
+def snapshot_name(key):
+    """`<session_id>-<source>` (from the hook) -> `<safe sid>-<safe source>.md`."""
+    sid, _, src = key.rpartition("-") if "-" in key else (key, "", "")
+    return "%s-%s.md" % (safe_name(sid), safe_name(src) if src else "none")
+
+
+KEEP_S = 7 * 86400  # snapshots and change records outlive any realistic session
+
+
+def changed_notice(session_id, cwd):
+    """For Claude Code's UserPromptSubmit: one short note naming sources edited since this session's
+    pack was built, each change reported once. Silent when nothing changed or no pack was built."""
+    d = os.path.join(CACHE, "sessions")
+    sid = safe_name(session_id)
+    # exactly `<sid>-<source>.md`: safe names hold no '-', so another id that merely starts with
+    # this one can never match
+    snaps = [p for p in glob.glob(os.path.join(d, sid + "-*.md"))
+             if "-" not in os.path.basename(p)[len(sid) + 1:-3]]
+    if not snaps:
+        return ""
+    loaded = max(os.path.getmtime(p) for p in snaps)  # = when the build STARTED (session_snapshot)
+    seen_path = os.path.join(d, sid + ".seen.json")
+    try:
+        with open(seen_path) as f:
+            seen = json.load(f)
+        seen = seen if isinstance(seen, dict) else {}
+    except (OSError, ValueError):
+        seen = {}
+    hits = []
+    for path, keys in sorted(watched(config(), cwd).items()):
+        try:
+            m = os.path.getmtime(path)
+        except OSError:
+            continue  # a deleted file shows up as its directory's change
+        last = seen.get(path)
+        if m > loaded and (not isinstance(last, (int, float)) or m > last):
+            hits.append((path, keys, m))
+            seen[path] = m
+    if not hits:
+        return ""
+    write_atomic(seen_path, json.dumps(seen))
+    hm = lambda t: dt.datetime.fromtimestamp(t).astimezone().strftime("%H:%M")
+    rows = ["- %s (%s), edited %s" % (rel(p), ", ".join(KEY_TITLES.get(k, k) for k in ks), hm(m))
+            for p, ks, m in hits[:12]]
+    if len(hits) > 12:
+        rows.append("- ... and %d more" % (len(hits) - 12))
+    return ("[context-pack] changed since this session's context was loaded at %s. The copies in your context "
+            "are stale; re-read these before relying on them:\n%s" % (hm(loaded), "\n".join(rows)))
+
+
+def split(text, limit):
+    """Greedy chunks of at most `limit` UTF-16 units, breaking on lines; only a line longer than a
+    whole chunk is hard-wrapped."""
+    parts, cur, cur_n = [], "", 0
+    for line in text.splitlines(True):
+        n = u16(line)
+        if n > limit:
+            if cur:
+                parts.append(cur)
+                cur, cur_n = "", 0
+            piece, pn = "", 0
+            for ch in line:
+                cn = u16(ch)
+                if pn + cn > limit:
+                    parts.append(piece)
+                    piece, pn = "", 0
+                piece += ch
+                pn += cn
+            cur, cur_n = piece, pn
+            continue
+        if cur_n + n > limit:
+            parts.append(cur)
+            cur, cur_n = "", 0
+        cur += line
+        cur_n += n
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def write_atomic(path, text):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".context-pack.")
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)  # atomic: a parallel reader never sees a half-written file
+        return path
+    except OSError:
+        return None
+
+
+def session_snapshot(session, cwd):
+    """Build once per session under a lock; every parallel part hook then splits the same text.
+    Any trouble with the cache (unwritable, lock held too long) falls back to a private build:
+    the parts may then disagree at a boundary, but the pack is never lost."""
+    if os.name == "nt":  # no fcntl on native Windows; msvcrt locks byte 0 of the same file
+        import msvcrt
+
+        def try_lock(f):
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+
+        def unlock(f):
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        def try_lock(f):
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def unlock(f):
+            fcntl.flock(f, fcntl.LOCK_UN)
+    d = os.path.join(CACHE, "sessions")
+    path = os.path.join(d, snapshot_name(session))
+    try:
+        os.makedirs(d, exist_ok=True)
+        lock = open(os.path.join(d, ".lock"), "w")
+    except OSError:
+        return build(cwd)[0], os.path.join(CACHE, "context-pack.md")
+    with lock:
+        waited = 0.0
+        while True:  # bounded wait: a stuck holder must not run the hook past its timeout
+            try:
+                try_lock(lock)
+                break
+            except OSError:
+                if waited >= 10:
+                    return build(cwd)[0], os.path.join(CACHE, "context-pack.md")
+                time.sleep(0.05)
+                waited += 0.05
+        try:
+            if os.path.exists(path) and time.time() - os.path.getmtime(path) < 120:
+                with open(path, errors="replace") as f:
+                    return f.read(), path
+            t0 = time.time()
+            text = build(cwd)[0]
+            if write_atomic(path, text):
+                # stamp the snapshot with the build's START: a file edited while the build ran may be
+                # missing from it, and --changed must then still report that file
+                try:
+                    os.utime(path, (t0, t0))
+                except OSError:
+                    pass
+            write_atomic(os.path.join(CACHE, "context-pack.md"), text)
+            olds = glob.glob(os.path.join(d, "*.md")) + glob.glob(os.path.join(d, "*.seen.json"))
+            for old in olds:
+                if time.time() - os.path.getmtime(old) > KEEP_S:
+                    try:
+                        os.remove(old)
+                    except OSError:
+                        pass
+            return text, path
+        finally:
+            unlock(lock)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--cwd", default=os.getcwd())
+    ap.add_argument("--part", type=int)
+    ap.add_argument("--parts", type=int)
+    ap.add_argument("--session", help="hook session key: parallel parts share one snapshot")
+    ap.add_argument("--max", type=int, default=9500, help="UTF-16 units per part (Claude Code caps hooks at 10,000)")
+    ap.add_argument("--stats", action="store_true")
+    ap.add_argument("--json", action="store_true",
+                    help="sections + watched files as JSON (Pi: one prompt section each, rebuilt when a file changes)")
+    ap.add_argument("--changed", metavar="SESSION_ID",
+                    help="print a note naming sources edited since this session's pack was built (once each)")
+    a = ap.parse_args()
+    a.max = max(MIN_PART, a.max)
+    label_room = 300  # the part marker and an OVERFLOW notice fit in here
+    cwd = os.path.abspath(a.cwd)
+
+    if a.changed is not None:
+        note = changed_notice(a.changed, cwd) if a.changed else ""
+        if note:
+            print(note)
+        return 0
+    if a.json:
+        text, _, doc = build(cwd)
+        write_atomic(os.path.join(CACHE, "context-pack.md"), text)
+        doc["watch"] = watched(config(), cwd)
+        doc["chars"] = len(text)
+        print(json.dumps(doc))
+        return 0
+    if a.stats:
+        text, stats, _ = build(cwd)
+        for title, n in stats:
+            print("%6d  %s" % (n, title))
+        print("%6d  TOTAL chars (~%d tokens); %d parts at --max %d" % (
+            len(text), len(text) // 4, len(split(text, a.max - label_room)), a.max))
+        return 0
+    if a.part is None:
+        text = build(cwd)[0]
+        write_atomic(os.path.join(CACHE, "context-pack.md"), text)
+        sys.stdout.write(text)
+        return 0
+
+    k = a.parts or 1
+    if a.part < 1 or a.part > k:
+        return 0
+    if a.session:
+        text, where = session_snapshot(a.session, cwd)
+    else:
+        text = build(cwd)[0]
+        where = write_atomic(os.path.join(CACHE, "context-pack.md"), text) if a.part == 1 else os.path.join(CACHE, "context-pack.md")
+    chunks = split(text, a.max - label_room)
+    if a.part > len(chunks):
+        return 0  # fewer chunks than hooks: the extra hooks stay silent
+    body = chunks[a.part - 1]
+    if a.part == k and len(chunks) > k:
+        dropped = sum(len(c) for c in chunks[k:])
+        body = body.rstrip("\n") + ("\n\n[context-pack OVERFLOW: %d more chars did not fit in %d hooks. "
+                                    "Read %s now and tell the user to raise the hook count.]\n" % (dropped, k, where))
+    sys.stdout.write("<!-- context-pack part %d/%d -->\n%s" % (a.part, min(k, len(chunks)), body))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as ex:  # a hook must never brick a session, but must not hide either
+        print("[context-pack failed: %s: %s. Tell the user; run agent-harness/bin/brief and read "
+              "workcontext/Work/NOW.md and TODO.md by hand.]" % (type(ex).__name__, ex))
+        sys.exit(0)

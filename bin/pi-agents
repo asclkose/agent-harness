@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""pi-agents: write Pi copies of the reviewer agents in claude/agents/ to pi/agents/.
+
+Pi's subagent loader reads the same Markdown-with-frontmatter files as Claude Code, but its
+`tools:` list takes Pi's built-in names (read, grep, find, ls, bash) and matches them exactly:
+a Claude Code file's `Read, Grep, Glob` would leave the reviewer with no tools at all. So the
+Pi copy changes only the frontmatter (tool names, `effort` -> `thinking`, no extension tools); the prompt is
+byte-for-byte the Claude Code one. Edit claude/agents/, then run this.
+
+  pi-agents           write pi/agents/*.md
+  pi-agents --check   exit 1 (listing the files) if pi/agents/ is out of date; writes nothing
+
+Pi loads them from <cwd>/.pi/agents/ or ~/.pi/agent/agents/: link the files there.
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SRC = os.path.join(ROOT, "claude", "agents")
+DST = os.path.join(ROOT, "pi", "agents")
+TOOLS = {"Read": ["read"], "Grep": ["grep"], "Glob": ["find", "ls"], "Bash": ["bash"]}
+
+
+def convert(name, text):
+    if not text.startswith("---\n") or "\n---\n" not in text[4:]:
+        raise ValueError("%s: no frontmatter" % name)
+    head, body = text[4:].split("\n---\n", 1)
+    out = []
+    for line in head.split("\n"):
+        key, _, val = line.partition(":")
+        if key == "tools":
+            names = []
+            for t in (x.strip() for x in val.split(",")):
+                if t not in TOOLS:
+                    raise ValueError("%s: no Pi equivalent for tool %r; add it to TOOLS" % (name, t))
+                names += [n for n in TOOLS[t] if n not in names]
+            line = "tools: " + ", ".join(names)
+        elif key == "effort":
+            line = "thinking:" + val
+        out.append(line)
+    # Pi subagents inherit extension tools (codemode can call other tools, MCP servers can write),
+    # so `tools:` alone does not make a reviewer read-only: load no extensions
+    out.append("extensions: none")
+    note = "<!-- Generated from claude/agents/%s by bin/pi-agents: edit that file and re-run. -->\n" % name
+    return "---\n" + "\n".join(out) + "\n---\n" + note + body
+
+
+def main(argv):
+    check = "--check" in argv
+    stale = []
+    for name in sorted(f for f in os.listdir(SRC) if f.endswith(".md")):
+        with open(os.path.join(SRC, name), encoding="utf-8") as fh:
+            want = convert(name, fh.read())
+        path = os.path.join(DST, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                have = fh.read()
+        except OSError:
+            have = None
+        if have == want:
+            continue
+        stale.append(name)
+        if not check:
+            os.makedirs(DST, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(want)
+    extra = sorted(set(os.listdir(DST) if os.path.isdir(DST) else []) - set(os.listdir(SRC)))
+    if check:
+        if stale or extra:
+            print("pi/agents/ out of date: %s. next: bin/pi-agents" % ", ".join(stale + extra))
+            return 1
+        print("pi/agents/ in step with claude/agents/")
+        return 0
+    print("wrote %d file(s)%s" % (len(stale), ": " + ", ".join(stale) if stale else ""))
+    if extra:
+        print("not in claude/agents/ (remove by hand if retired): " + ", ".join(extra))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ValueError as e:
+        print("pi-agents: %s" % e, file=sys.stderr)
+        sys.exit(2)

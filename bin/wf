@@ -1,0 +1,2330 @@
+#!/usr/bin/env python3
+"""wf - named workflows with COUNT-based loops, assurance tiers and evidence-backed gates.
+
+Pick a pipeline that matches the shape of the work, size it with a tier, then walk it. Loops
+are bounded by iteration count, never by wall-clock time: "run the judge 3 times" is a budget
+you can reason about; "loop for 10 minutes" is not.
+
+State lives on disk (.wf/state.json) so a run survives context compaction — the same
+reason agent-loop keeps state on disk. `wf next` always tells you where you are.
+
+  wf list                          available workflows
+  wf show <name> [--tier T]        phases, loop budgets, gates (for one tier)
+  wf tier [--range R --repo P | --files ...] [--signals a,b]
+                                   suggest an assurance tier (T0-T3) from a diff
+  wf past [<name>] [--tier T] [--like "task words"] [-n N] [--full]
+                                   finished runs and how long they took, most similar first, plus
+                                   your estimating track record (wf keeps the record; you estimate)
+  wf estimate <name> [--tier T]    a workflow's phases and its past runs, to estimate from
+  wf estimate --history            each finished run: its estimate (yours or, before 2026-11-04,
+                                   wf's), actual, inside/over/under, notes
+  wf note "<text>"                 attach a note to the current or last run (why it ran long/short)
+  wf start <name> [--tier T] [--task "..."] --estimate "20-45m" [--basis "why"]
+                                   begin a run with YOUR time range (required in an agent session)
+  wf next                          what to do now  (the command you call most)
+  wf iterate [--evidence F] [--note "..."]
+                                   record one loop pass, same phase
+  wf final-verify --repo P --base COMMIT --describe
+                                   list required rule sources for the final check manifest
+  wf final-verify --repo P --manifest M --output D
+                                   run final checks; write receipt/logs outside the worktree
+  wf pass [--evidence F|TEXT] [--override "why"] [--note "..."]
+                                   phase satisfied -> advance. GATES REQUIRE EVIDENCE.
+  wf fail [--note "..."]           phase failed -> escalate to the human, stop
+  wf status                        run state, tier, estimate vs elapsed, evidence per gate
+  wf park [--note "..."]           pause the clock (waiting on an author, overnight); `wf resume`
+  wf abort [--note "..."]          end the run
+  wf runs [--full]                 every unfinished run in this workspace (any session), newest first
+  wf adopt <session>               take over another session's run (after /clear, a crash, a shell)
+  wf audit                         the audit packet: each phase's pass time, gap, evidence (and whether
+                                   its file changed since), overrides, refusals, loop use, mechanical
+                                   flags; a fresh `review-process` agent checks it against reality
+  wf log                           the append-only event log
+  wf config                        the workspace harness config, resolved
+
+Every command takes --json. Exit: 0 ok · 1 usage/error · 2 no active run ·
+3 loop budget exhausted (a signal, not an obstacle — do not raise it to force a pass) ·
+4 gate refused (missing evidence, or open findings above the gate's threshold)
+"""
+from __future__ import print_function
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+
+# realpath, not abspath: this script is INSTALLED AS A SYMLINK into ~/.local/bin, and
+# abspath does not resolve symlinks — it would look for workflows/ next to the symlink.
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+DEFS = os.environ.get("WF_DEFS", os.path.join(HERE, "..", "workflows"))
+TIERS = os.environ.get("WF_TIERS", os.path.join(ROOT, "config", "tiers.json"))
+# The workspace config (paths to the knowledge base, misses log, learner profile, build map)
+# lives next to the harness, because it wires THIS workspace, not the harness in general.
+CONFIG = os.environ.get("HARNESS_CONFIG", os.path.join(os.path.dirname(ROOT), "harness.config.json"))
+def session_id():
+    """The agent session this process runs in: Claude Code's id, else Pi's (2026-11-04: Pi sessions
+    used to share one workspace-level run, so a second Pi session could not start a workflow)."""
+    return os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("PI_SESSION_ID") or None
+
+
+def _home_dir():
+    """Run state follows the SESSION, not the directory: an agent `cd`s into worktrees and code
+    repos mid-run, and parallel sessions must not share a run.
+      $WF_HOME                                  explicit override (tests, scripts)
+      <workspace>/.wf/sessions/<session id>     inside Claude Code or Pi, when a workspace config exists
+      ./.wf                                     no workspace config (a plain repo)
+      <workspace>/.wf                           a workspace without a session id (a human shell)"""
+    if os.environ.get("WF_HOME"):
+        return os.environ["WF_HOME"]
+    if not os.path.isfile(CONFIG):
+        return os.path.join(os.getcwd(), ".wf")
+    ws = os.path.dirname(os.path.abspath(CONFIG))
+    raw = session_id() or ""
+    sid = re.sub(r"[^A-Za-z0-9._-]", "", raw).strip(".")
+    if raw and not sid:  # an id with no safe characters still names a session, not the shared slot
+        import hashlib
+        sid = "h" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
+    return os.path.join(ws, ".wf", "sessions", sid) if sid else os.path.join(ws, ".wf")
+
+
+def _log_path():
+    """One append-only log per workspace, shared by every session, so estimate calibration
+    sees all finished runs. Without a workspace (or with $WF_HOME) it sits beside the state."""
+    if os.environ.get("WF_HOME") or not os.path.isfile(CONFIG):
+        return os.path.join(HOME_DIR, "log.jsonl")
+    return os.path.join(os.path.dirname(os.path.abspath(CONFIG)), ".wf", "log.jsonl")
+
+
+HOME_DIR = _home_dir()
+STATE = os.path.join(HOME_DIR, "state.json")
+LOG = _log_path()
+
+GATE_REFUSED = 4
+SEV_RANK = {"info": 0, "nit": 0, "low": 1, "minor": 1, "p3": 1, "medium": 2, "moderate": 2,
+            "p2": 2, "high": 3, "major": 3, "p1": 3, "critical": 4, "blocker": 4, "p0": 4}
+CLOSED = {"fixed", "escalated", "dismissed", "wontfix", "rejected", "duplicate"}
+VERDICTS = {"CONFIRMED", "PLAUSIBLE", "REJECTED"}
+EVIDENCE_KINDS = ("none", "any", "file", "worktree", "findings", "findings-clean", "findings-verified", "plan-review", "final-verification")
+# A run that "finishes" in under this share of its estimate was almost always recorded after the
+# work was done (start, then every phase passed in a minute): it must not calibrate estimates.
+RETRO_RATIO = 0.15
+RETRO_NO_ESTIMATE_MIN = 5  # the same cutoff for a run started without an estimate (a shell run)
+
+
+def _utcnow():
+    """Naive UTC now (the stdlib's naive-UTC helper is deprecated from Python 3.12)."""
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+
+def now():
+    return _utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _line(v, n=None):
+    """A recorded value as ONE printable line. Task names, override reasons and evidence text reach
+    other sessions' context (wf runs, the session-start list, the audit packet); a newline or escape in
+    them must not be able to start a fake line of instructions or flags."""
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", v if isinstance(v, str) else str(v)).strip()
+    return s[:n] if n else s
+
+
+def die(msg, code=1):
+    sys.stderr.write("error: %s\n" % msg)
+    sys.exit(code)
+
+
+def defs_dir():
+    d = os.path.abspath(DEFS)
+    if not os.path.isdir(d):
+        die("no workflows directory at %s (set WF_DEFS)" % d)
+    return d
+
+
+def load_defs():
+    out = {}
+    for fn in sorted(os.listdir(defs_dir())):
+        if not fn.endswith(".json"):
+            continue
+        p = os.path.join(defs_dir(), fn)
+        try:
+            with open(p) as fh:
+                w = json.load(fh)
+        except Exception as e:
+            sys.stderr.write("warning: skipping %s (%s)\n" % (fn, e))
+            continue
+        if w.get("name"):
+            out[w["name"]] = w
+    return out
+
+
+def load_json(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def load_tiers():
+    t = load_json(TIERS, {})
+    t.setdefault("order", ["T0", "T1", "T2", "T3"])
+    t.setdefault("default", "T2")
+    return t
+
+
+def load_state():
+    try:
+        with open(STATE) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def save_state(st):
+    if not os.path.isdir(HOME_DIR):
+        os.makedirs(HOME_DIR)
+    st["updated_at"] = now()
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(st, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, STATE)  # atomic: a crash mid-write cannot corrupt state; rename fails on Windows if STATE exists
+
+
+def append_log(event):
+    if not os.path.isdir(os.path.dirname(LOG)):
+        os.makedirs(os.path.dirname(LOG))
+    event["ts"] = now()
+    sid = session_id()
+    if sid:
+        event.setdefault("session", sid)
+    with open(LOG, "a") as fh:
+        fh.write(json.dumps(event) + "\n")
+
+
+def read_log():
+    if not os.path.exists(LOG):
+        return []
+    out = []
+    with open(LOG) as fh:
+        for l in fh:
+            l = l.strip()
+            if l:
+                try:
+                    e = json.loads(l)
+                except Exception:
+                    continue
+                if isinstance(e, dict):  # a stray non-object line must not break every command
+                    out.append(e)
+    return out
+
+
+def _num(v, positive=False):
+    """``v`` as a finite float (not a bool), or None: log lines from any session or hand edit
+    must not crash estimates."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)  # an integer too big for a float raises OverflowError
+    except (OverflowError, ValueError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return f if (f > 0 or (not positive and f == 0)) else None
+
+
+def _pred(p):
+    """A recorded prediction {min, lo, hi} with numeric values, or None."""
+    if not isinstance(p, dict):
+        return None
+    vals = [_num(p.get(k)) for k in ("min", "lo", "hi")]
+    return dict(zip(("min", "lo", "hi"), vals)) if None not in vals else None
+
+
+# a run is open until it is done or aborted: escalated (after `wf fail`) waits on the user and `wf abort`
+OPEN_STATUSES = ("active", "exhausted", "escalated")
+
+
+def other_session_runs():
+    """Active runs that belong to other sessions in this workspace (a /clear or a resumed
+    session gets a new id, and a human shell has none)."""
+    if not os.path.isfile(CONFIG):
+        return []
+    base = os.path.join(os.path.dirname(os.path.abspath(CONFIG)), ".wf", "sessions")
+    out = []
+    for sid in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        p = os.path.join(base, sid, "state.json")
+        if os.path.join(base, sid) == os.path.abspath(HOME_DIR) or not os.path.isfile(p):
+            continue  # isfile: a FIFO or a directory named state.json would hang or crash the listing
+        st = load_json(p, None)
+        if isinstance(st, dict) and st.get("status") in OPEN_STATUSES:
+            out.append((sid, st))
+    # a run started from a human shell (no session id) lives at <workspace>/.wf/state.json
+    shell = os.path.join(os.path.dirname(base), "state.json")
+    st = load_json(shell, None) if os.path.isfile(shell) else None
+    if os.path.dirname(shell) != os.path.abspath(HOME_DIR) and isinstance(st, dict) and st.get("status") in OPEN_STATUSES:
+        out.append(("shell", st))
+    return out
+
+
+def require_state():
+    st = load_state()
+    if not st:
+        sys.stderr.write("error: no active workflow run in %s\n" % HOME_DIR)
+        others = other_session_runs()
+        for sid, o in others[:5]:
+            sys.stderr.write("  another session has one: %s  %s (%s) — %s\n" % (
+                _line(sid, 80), _line(o.get("workflow"), 40), _line(o.get("status"), 20), _line(o.get("task") or "", 60)))
+        sys.stderr.write("next: %s\n" % ("wf adopt <session id>  |  wf start <name>" if others
+                                          else "wf list  |  wf start <name>"))
+        sys.exit(2)
+    return st
+
+
+# ───────────────────────────── tiers and phases ─────────────────────────────
+def per_tier(value, tier):
+    """A phase field may be a scalar (same for every tier) or {tier: value}."""
+    if isinstance(value, dict):
+        return value.get(tier)
+    return value
+
+
+def phases_of(w, tier=None):
+    ph = w.get("phases") or []
+    if tier is None:
+        return ph
+    return [p for p in ph if not p.get("tiers") or tier in p["tiers"]]
+
+
+def run_phases(st, w):
+    """The phases this run walks: the tier's subset, frozen at start. Old states have no tier."""
+    ids = st.get("phases")
+    if ids is None:
+        # Legacy pre-tier runs predate final verification and cannot create its
+        # T2/T3 receipt. Preserve that older path rather than retrofit the gate.
+        return [p for p in phases_of(w) if p["id"] != "final_verify"]
+    by_id = dict((p["id"], p) for p in phases_of(w))
+    return [by_id[i] for i in ids if i in by_id]
+
+
+def current_phase(st, w):
+    """The phase named in state, found BY ID. phase_index is only a cache: if the workflow
+    file changed under a live run (a phase added, removed or renamed), trusting the index
+    would silently move the run to a different phase and could skip a gate."""
+    ph = run_phases(st, w)
+    pid = st.get("phase")
+    if pid is None:
+        i = st.get("phase_index", 0)
+        return ph[i] if i < len(ph) and st.get("status") == "active" else None
+    for i, p in enumerate(ph):
+        if p["id"] == pid:
+            st["phase_index"] = i
+            return p
+    die("current phase '%s' is not in workflow '%s' any more (the definition changed under "
+        "this run). Restore it, or `wf abort` and start again." % (pid, w.get("name")), 1)
+
+
+def loop_of(phase, tier=None):
+    lp = phase.get("loop") or {}
+    mx = per_tier(lp.get("max_iterations"), tier) if tier else lp.get("max_iterations")
+    if isinstance(mx, dict):  # tier-less call on a tiered loop: report the largest budget
+        mx = max(mx.values()) if mx else None
+    return mx, lp.get("until")
+
+
+def evidence_kind(phase):
+    k = phase.get("evidence")
+    if k:
+        if k not in EVIDENCE_KINDS:
+            die("phase '%s' declares evidence %r; use one of %s" % (
+                phase.get("id"), k, ", ".join(EVIDENCE_KINDS)), 1)
+        return k
+    return "any" if phase.get("gate") else "none"
+
+
+def allowed_tiers(w, tiers):
+    return w.get("tiers") or tiers["order"]
+
+
+def resolve_tier(w, tier, tiers):
+    if tier is None:
+        tier = w.get("default_tier") or tiers["default"]
+        if tier not in allowed_tiers(w, tiers):
+            tier = allowed_tiers(w, tiers)[-1]
+    tier = tier.upper()
+    if tier not in tiers["order"]:
+        die("unknown tier %s (have: %s)" % (tier, ", ".join(tiers["order"])))
+    if tier not in allowed_tiers(w, tiers):
+        ok = allowed_tiers(w, tiers)
+        # the nearest tier this workflow runs at; for a code change, the sibling that runs here
+        above = [t for t in ok if tiers["order"].index(t) > tiers["order"].index(tier)]
+        near = above[0] if above else ok[-1]
+        alt = [n for n, x in sorted(load_defs().items())
+               if w.get("writes_code") and tier in (x.get("tiers") or []) and x.get("writes_code")]
+        die("%s does not run at %s (allowed: %s); use --tier %s%s" % (
+            w["name"], tier, ", ".join(ok), near,
+            (", or for a change this size: %s" % ", ".join(alt)) if alt else ""))
+    return tier
+
+
+def estimate_rows(w, tier):
+    rows, total, unknown = [], 0, 0
+    for p in phases_of(w, tier):
+        est = per_tier(p.get("est_min"), tier)
+        mx, _u = loop_of(p, tier)
+        marks = []
+        if p.get("gate"):
+            marks.append("gate:%s" % evidence_kind(p))
+        if mx:
+            marks.append("loop x%d" % mx)
+        if p.get("fresh_context"):
+            marks.append("fresh")
+        if p.get("human"):
+            marks.append("HUMAN")
+        if isinstance(est, (int, float)):
+            total += est
+        else:
+            unknown += 1
+        rows.append({"phase": p["id"], "estMin": est, "marks": marks})
+    return rows, total, unknown
+
+
+def looks_retro(st, actual):
+    """Recorded after the work: a sliver of the estimate AND phases passed seconds apart. A
+    genuinely quick run still spends real time in its phases, so it keeps counting. With no
+    estimate (a shell run), the burst of passes alone decides."""
+    r = est_of(st)
+    est = r[0] if r else float(_num(st.get("estimate_min"), positive=True) or 0)
+    # with no estimate, "a sliver" means a few minutes: a run that really took longer, whose last
+    # gates were passed in a burst, keeps its timing
+    if actual is None or actual >= (RETRO_RATIO * est if est else RETRO_NO_ESTIMATE_MIN):
+        return False
+    sid = session_id()
+    ts = sorted(e.get("ts", "") for e in read_log()
+                if e.get("event") in ("pass", "iterate") and e.get("ts", "") >= st.get("started_at", "")
+                # a shell run counts only shell events: other sessions' passes share the log
+                and (e.get("session") is None if sid is None else e.get("session") in (None, sid)))
+    try:
+        t = [dt.datetime.strptime(x, "%Y-%m-%dT%H:%M:%SZ") for x in ts]
+    except Exception:
+        return False
+    gaps = [(b - a).total_seconds() for a, b in zip(t, t[1:])]
+    return len(gaps) >= 2 and sum(1 for g in gaps if g < 20) * 2 >= len(gaps)
+
+
+def is_retro(e):
+    if e.get("retro") is True:
+        return True
+    # unmistakable whatever the cadence (and for runs logged before the flag existed)
+    act, est = _num(e.get("actual_min")), _num(e.get("estimate_min"), positive=True)
+    if est is None and isinstance(e.get("estimate"), dict):
+        est = _num(e["estimate"].get("lo"), positive=True)
+    return act is not None and est is not None and act < 0.05 * est
+
+
+def _quantile(xs, q):
+    xs = sorted(xs)
+    pos = (len(xs) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(xs) - 1)
+    return xs[lo] + (xs[hi] - xs[lo]) * (pos - lo)
+
+
+# ───────────────────────────── estimates ─────────────────────────────
+# The agent decides how long a run will take; wf only keeps the record (the user, 2026-11-04: "the
+# agent should make the time determination; the workflow or agent harness should just hold past
+# tasks and how long they took"). Before 2026-11-04 wf computed the number itself from the
+# phases' est_min plan scaled by past actual/plan ratios; those runs keep their `predicted`
+# range in the log and are labelled `wf` wherever history is shown.
+
+ESTIMATE_USAGE = ('--estimate "<low>-<high>", e.g. "20-45m", "1-2h", "45m-1h30m" (a bare number '
+                  'is minutes; one unit at the end applies to both ends; - or \u2013 or "to")')
+_EST_TOKEN = re.compile(r"([0-9]{1,6}(?:\.[0-9]{1,3})?)\s*(hours?|hrs?|h|minutes?|mins?|m)?\s*")
+
+
+def _est_tokens(text):
+    toks, pos, text = [], 0, text.strip().lower()
+    while pos < len(text):
+        m = _EST_TOKEN.match(text, pos)
+        if not m or m.end() == pos:
+            return None
+        toks.append((float(m.group(1)), (m.group(2) or "")[:1]))
+        pos = m.end()
+    return toks or None
+
+
+def parse_estimate(text):
+    """'20-45m' -> (20.0, 45.0) minutes. Raises ValueError with a message an agent can act on.
+    A range is required: a single number cannot be scored as inside or outside."""
+    parts = re.split(r"\s*(?:-|\u2013|\u2014|\bto\b)\s*", str(text or "").strip(), flags=re.I)
+    if len(parts) != 2:
+        raise ValueError("give a range, low to high: %s" % ESTIMATE_USAGE)
+    toks = [_est_tokens(p) for p in parts]
+    if None in toks:
+        raise ValueError("cannot read %r as a time range: %s" % (text, ESTIMATE_USAGE))
+    # the high end's leading unit ("1-2h30" is 1 to 2 h 30 m, not 1 m to 2 h 30 m)
+    tail_unit = next((u for _n, u in toks[1] if u), "m")
+    vals = []
+    for side, ts in enumerate(toks):
+        total = 0.0
+        for i, (n, u) in enumerate(ts):
+            # a lone bare number takes the unit written at the end ("1-2h"); after hours, minutes ("1h30")
+            u = u or (tail_unit if (len(ts) == 1 and side == 0) else "m")
+            total += n * 60 if u == "h" else n
+        vals.append(round(total, 1))
+    lo, hi = vals
+    if lo >= hi and len(toks[0]) == 1 and not toks[0][0][1]:
+        lo = round(toks[0][0][0], 1)  # "45-1h30": the bare low end only fits as minutes
+    if not 0 < lo < hi:
+        raise ValueError("the range must run from a low above 0 to a higher high (got %s to %s): %s"
+                         % (fmt_min(lo), fmt_min(hi), ESTIMATE_USAGE))
+    if hi > 7 * 24 * 60:
+        raise ValueError("%s is over a week; split the work into smaller runs" % fmt_min(hi))
+    return lo, hi
+
+
+def est_of(e):
+    """(lo, hi, by) for a run or log entry: the agent's own range (2026-11-04 on), else the range
+    wf computed before that (`predicted`), else None."""
+    x = e.get("estimate") if isinstance(e, dict) else None
+    if isinstance(x, dict):
+        lo, hi = _num(x.get("lo"), positive=True), _num(x.get("hi"), positive=True)
+        if lo and hi and lo <= hi:
+            # a view row re-labels wf's old range as by="wf"; a logged agent estimate says "agent"
+            return lo, hi, ("wf" if x.get("by") == "wf" else "agent")
+    p = _pred(e.get("predicted")) if isinstance(e, dict) else None
+    if p and p["lo"] <= p["hi"]:
+        return p["lo"], p["hi"], "wf"
+    return None
+
+
+def hit_of(e):
+    """yes / over / under against the run's own range, computed when read so old and new runs
+    are scored the same way; None when there is no range, no actual, or the run was recorded
+    after the work."""
+    r, act = est_of(e), _num(e.get("actual_min"))
+    if not r or act is None or is_retro(e):
+        return None
+    return "yes" if r[0] <= act <= r[1] else ("over" if act > r[1] else "under")
+
+
+def fmt_est(r):
+    return "%s\u2013%s" % (fmt_min(r[0]), fmt_min(r[1])) if r else "none"
+
+
+def _run_key(e):
+    """(started_at, workflow) as strings, or None: a hand-edited row may hold any JSON there."""
+    s, w = e.get("started_at"), e.get("workflow")
+    return (s, w) if isinstance(s, str) and s and isinstance(w, str) else None
+
+
+def run_notes():
+    notes = {}
+    for e in read_log():
+        if e.get("event") == "note" and _run_key(e):
+            notes.setdefault(_run_key(e), []).append(str(e.get("note", "")))
+    return notes
+
+
+_STOPWORDS = set("the and for with from this that into onto are was were has have not but you your "
+                 "its then than when what which who how why add fix make use run new".split())
+
+
+def _words(s):
+    return set(w for w in re.findall(r"[a-z0-9][a-z0-9_.-]{2,}", str(s or "").lower())
+               if w not in _STOPWORDS)
+
+
+def past_runs(workflow=None, tier=None, like=None):
+    """Finished runs, most useful first: most words shared with `like` (the task at hand), then
+    the same tier, then newest. Pure record: no projection is made from them."""
+    notes, want, runs = run_notes(), _words(like), []
+    for i, e in enumerate(read_log()):
+        act = _num(e.get("actual_min"))
+        if e.get("event") != "done" or act is None or not isinstance(e.get("workflow"), str):
+            continue
+        if workflow and e.get("workflow") != workflow:
+            continue
+        est = est_of(e)
+        basis = e["estimate"].get("basis") if isinstance(e.get("estimate"), dict) else None
+        plan = _num(e.get("estimate_min"), positive=True)
+        # only known fields, cleaned: a hand-edited row must not leak NaN or junk into --json
+        runs.append({"workflow": e["workflow"], "tier": e.get("tier") if isinstance(e.get("tier"), str) else None,
+                     "task": str(e.get("task") or ""),
+                     "started_at": e.get("started_at") if isinstance(e.get("started_at"), str) else None,
+                     "actual_min": act,
+                     "estimate": dict(lo=est[0], hi=est[1], by=est[2], basis=basis if isinstance(basis, str) else None)
+                     if est else None,
+                     "plan_min": None if est else plan,
+                     "notes": notes.get(_run_key(e), []) if _run_key(e) else [],
+                     "hit": hit_of(e), "retro": is_retro(e),
+                     "shared": len(want & _words(e.get("task"))) if want else 0,
+                     "sameTier": bool(tier) and e.get("tier") == tier, "_i": i})
+    runs.sort(key=lambda r: (r["shared"], r["sameTier"], r["_i"]), reverse=True)
+    for r in runs:
+        r.pop("_i", None)
+    return runs
+
+
+def run_stats(runs):
+    """Count and spread of actual times (runs recorded after the work left out)."""
+    acts = [float(r["actual_min"]) for r in runs if not r.get("retro")]
+    if not acts:
+        return None
+    return {"runs": len(acts), "median": round(_quantile(acts, 0.5), 1),
+            "low": round(min(acts) if len(acts) < 5 else _quantile(acts, 0.1), 1),
+            "high": round(max(acts) if len(acts) < 5 else _quantile(acts, 0.9), 1)}
+
+
+def track_record(runs=None):
+    """How the agent's own ranges have held up: hits / scored, and the median actual/high."""
+    runs = past_runs() if runs is None else runs
+    mine = [r for r in runs if r.get("hit") and (r.get("estimate") or {}).get("by") == "agent"]
+    if not mine:
+        return None
+    ratios = [x for x in (float(r["actual_min"]) / float(r["estimate"]["hi"]) for r in mine)
+              if x == x and x not in (float("inf"), float("-inf"))]
+    if not ratios:
+        return None
+    return {"scored": len(mine), "inside": sum(1 for r in mine if r["hit"] == "yes"),
+            "over": sum(1 for r in mine if r["hit"] == "over"),
+            "under": sum(1 for r in mine if r["hit"] == "under"),
+            "actualOverHigh": round(_quantile(ratios, 0.5), 2)}
+
+
+def track_line(tr):
+    if not tr:
+        return "your estimates so far: none scored yet"
+    return ("your estimates so far: %d of %d inside their range (%d over, %d under); actual time is "
+            "typically x%.2f of your high end" % (tr["inside"], tr["scored"], tr["over"], tr["under"],
+                                                  tr["actualOverHigh"]))
+
+
+def past_view(workflow=None, tier=None, like=None, n=8, full=False):
+    if n is not None and n < 1:
+        die("-n must be 1 or more (or --full for every run)")
+    runs = past_runs(workflow, tier, like)
+    allruns = past_runs() if workflow else runs
+    return {"workflow": workflow, "tier": tier, "like": like, "found": len(runs),
+            "runs": runs if full else runs[:n],
+            "sameTier": run_stats([r for r in runs if r["sameTier"]]) if tier else None,
+            "anyTier": run_stats(runs), "track": track_record(allruns)}
+
+
+def print_past(v, full=False):
+    what = v["workflow"] or "all workflows"
+    if not v["found"]:
+        print("no finished %s runs in the log yet (%s)." % (what, LOG))
+        if v["workflow"]:
+            print("  Estimate from the phases (`wf show %s%s`) and the task itself; a first estimate is "
+                  "rough, and it is scored all the same." % (v["workflow"], (" --tier " + v["tier"]) if v["tier"] else ""))
+        print(track_line(v["track"]))
+        return
+    order = ("most similar to the task first" if _words(v["like"]) else
+             ("same tier first, newest first" if v["tier"] else "newest first"))
+    print("past %s runs (%s): %d found, %d shown%s" % (
+        what, order, v["found"], len(v["runs"]), "" if full or len(v["runs"]) == v["found"] else "; -n N or --full for more"))
+    print("  %-9s %-20s %-6s %-18s %s" % ("ACTUAL", "ESTIMATE (by)", "HIT", "RUN", "TASK"))
+    for r in v["runs"]:
+        est = r.get("estimate")
+        ecell = ("%s (%s)" % (fmt_est((est["lo"], est["hi"])), "you" if est["by"] == "agent" else "wf")) if est else (
+            "plan %s (wf)" % fmt_min(r["plan_min"]) if r.get("plan_min") else "-")
+        flag = "  [recorded after the work?]" if r.get("retro") else ""
+        task = str(r.get("task") or "")
+        print("  %-9s %-20s %-6s %-18s %s%s" % (fmt_min(r["actual_min"]), ecell, r.get("hit") or "-",
+                                             ("%s %s" % (r.get("workflow"), r.get("tier") or ""))[:18],
+                                             task if full else task[:60], flag))
+        if est and est.get("basis"):
+            print("  %s basis: %s" % (" " * 7, est["basis"] if full else est["basis"][:140]))
+        for note in (r["notes"] if full else r["notes"][-1:]):
+            print("  %s note: %s" % (" " * 8, " / ".join(note.splitlines()) if full else note.replace("\n", " / ")[:140]))
+    for label, s in ((("%s at %s" % (what, v["tier"])) if v["tier"] else None, v["sameTier"]), (what, v["anyTier"])):
+        if label and s:
+            print("%s: %d finished, median %s (%s to %s)" % (label, s["runs"], fmt_min(s["median"]),
+                                                       fmt_min(s["low"]), fmt_min(s["high"])))
+    print(track_line(v["track"]))
+
+
+def phase_line(rows):
+    return " > ".join("%s%s" % (r["phase"], ("[%s]" % " ".join(r["marks"])) if r["marks"] else "")
+                      for r in rows)
+
+
+def fmt_min(m):
+    if m is None or m != m or m in (float("inf"), float("-inf")):
+        return "?"
+    m = int(round(m))
+    return ("%d h %02d m" % (m // 60, m % 60)) if m >= 60 else ("%d m" % m)
+
+
+def fmt_range(pred):
+    return "~%s (likely %s–%s)" % (fmt_min(pred["min"]), fmt_min(pred["lo"]), fmt_min(pred["hi"]))
+
+
+def over_estimate_line(st, elapsed):
+    """A warning once a run passes the agent's high end, and a stop at twice it (G-0016: 'When
+    elapsed time passes ~2x the estimate, stop and ask the user'). None while inside."""
+    r = est_of(st)
+    if not r or elapsed is None or st.get("status") != "active" or elapsed <= r[1]:
+        return None
+    whose = "YOUR ESTIMATE" if r[2] == "agent" else "THE ESTIMATE"
+    if elapsed > 2 * r[1]:
+        return ("PAST 2x %s (%s elapsed, high end %s): stop and ask the user before going on "
+                "(G-0016)." % (whose, fmt_min(elapsed), fmt_min(r[1])))
+    return ("over %s (%s elapsed, high end %s): tell the user, with what is taking longer."
+            % (whose.lower(), fmt_min(elapsed), fmt_min(r[1])))
+
+
+# ───────────────────────────── evidence ─────────────────────────────
+def load_findings(path):
+    """Accepts {"findings": [...]} or a bare list. Returns (findings, error)."""
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except Exception as e:
+        return None, "evidence for this gate must be a findings JSON file (%s)" % e
+    items = data.get("findings") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return None, "findings JSON needs a `findings` list"
+    for i, f in enumerate(items):
+        if not isinstance(f, dict):
+            return None, "finding %d is not an object" % i
+        sev = str(f.get("severity", "")).lower()
+        if sev not in SEV_RANK:
+            return None, "finding %d has severity %r; use one of %s" % (
+                i, f.get("severity"), "critical high medium low info")
+        # a finding nobody can check is not a finding: it needs the claim and what backs it
+        if not str(f.get("claim") or f.get("title") or "").strip():
+            return None, "finding %d has no `claim`" % i
+        if not str(f.get("evidence") or "").strip():
+            return None, "finding %d (%s) has no `evidence`: cite the code, command or output" % (
+                i, str(f.get("claim") or f.get("title"))[:60])
+    return items, None
+
+
+def reviewers_of(path, items, phase):
+    """Who a findings file says produced it: a top-level `reviewers` list plus each finding's
+    `found_by`. A label, not proof (whoever writes the file writes the label), but it puts the
+    reviewers on the record and makes skipping them a stated choice. A fresh-context phase whose
+    file names none gets a warning: a hand-written `{"findings": []}` looks exactly like that."""
+    names = []
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        top = data.get("reviewers") if isinstance(data, dict) else None
+    except Exception:
+        top = None
+    for n in (top if isinstance(top, list) else []) + [f.get("found_by") for f in items]:
+        if isinstance(n, str) and n.strip() and n.strip() not in names:
+            names.append(n.strip())
+    if not names and phase.get("fresh_context"):
+        sys.stderr.write("warning: this findings file names no reviewer. Phase '%s' wants fresh reviewers: "
+                         "dispatch them and record who ran, e.g. {\"reviewers\": [\"review-happy-path\", ...], "
+                         "\"findings\": [...]}\n" % phase.get("id"))
+    return names
+
+
+def finding_key(f):
+    """Identity of a finding across review and verify: its path, its line and the start of its
+    claim (two findings of one bug class in sibling files must not collapse into one)."""
+    m = re.match(r"^(.*?)(?::(\d+))?(?::\d+)?$", str(f.get("file") or "").strip())
+    path = os.path.normpath(m.group(1)) if m and m.group(1) else ""
+    line = str(f.get("line") or (m.group(2) if m else "") or "")
+    claim = re.sub(r"\s+", " ", str(f.get("claim") or f.get("title") or "")).strip().lower()[:80]
+    return "%s:%s|%s" % (path, line, claim)
+
+
+def _evhash(f):
+    return hashlib.sha256(str(f.get("evidence") or "").strip().encode()).hexdigest()[:12]
+
+
+def fingerprints(items):
+    """key -> [{sev, ev}, ...]: a list, so identical-looking findings are each accounted for."""
+    out = {}
+    for f in items:
+        out.setdefault(finding_key(f), []).append(
+            {"sev": SEV_RANK[str(f["severity"]).lower()], "ev": _evhash(f)})
+    return out
+
+
+def merge_fingerprints(a, b):
+    """Union across review passes: a finding seen in any pass stays owed a verdict."""
+    out = dict((k, list(v) if isinstance(v, list) else [v]) for k, v in (a or {}).items())
+    for k, v in (b or {}).items():
+        v = list(v) if isinstance(v, list) else [v]
+        if len(v) > len(out.get(k, [])):
+            out[k] = v
+    return out
+
+
+# A single token that looks like a file (has a slash or an extension) and is not a URL or a
+# pytest node id. Such a token must exist; anything else is inline prose.
+PATHISH = re.compile(r"^(?!\S*://)(?!\S*::)(?:\S*/\S*|\S+\.[A-Za-z0-9]{1,6})$")
+
+
+def check_plan_review(path, st):
+    """Validate a local review receipt, not a signature or proof of human/UI provenance.
+
+    As of 2026-11-04: receipts make approval auditable and catch stale/malformed evidence;
+    a writer can still fabricate one. They are advisory provenance, not a hostile-agent sandbox.
+    """
+    if not os.path.isfile(path):
+        return None, "plan-review needs the JSON receipt file path, not inline text"
+    try:
+        with open(path, "rb") as fh:
+            blob = fh.read(65537)
+        if len(blob) > 65536:
+            return None, "plan-review receipt exceeds 64 KiB"
+        # Python accepts NaN/Infinity by default; receipts must be strict JSON, even in extra fields.
+        def invalid_constant(value):
+            raise ValueError("non-finite JSON number: " + value)
+        def finite_float(value):
+            number = float(value)
+            return invalid_constant(value) if abs(number) == float("inf") else number
+        data = json.loads(blob, parse_constant=invalid_constant, parse_float=finite_float)
+    except (OSError, ValueError, RecursionError) as e:
+        return None, "plan-review needs a readable JSON receipt (%s)" % e
+    if not isinstance(data, dict):
+        return None, "plan-review receipt must be a JSON object"
+    if type(data.get("version")) is not int or data["version"] != 1:
+        return None, "plan-review version must be 1"
+
+    def text(value, minimum, maximum):
+        return (isinstance(value, str) and minimum <= len(value.strip()) <= maximum
+                and len(value) <= maximum and sum(c.isalnum() for c in value) >= 2
+                and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", value))
+
+    for key, minimum, maximum in (("gate_id", 36, 36), ("run_id", 1, 200),
+                                  ("workflow", 1, 100), ("summary", 8, 2000), ("estimate", 2, 120)):
+        if not text(data.get(key), minimum, maximum):
+            return None, "plan-review %s must be meaningful text (%d-%d characters)" % (key, minimum, maximum)
+    try:
+        if str(uuid.UUID(data["gate_id"])) != data["gate_id"].lower():
+            raise ValueError("not a canonical UUID")
+    except ValueError:
+        return None, "plan-review gate_id must be a UUID string"
+    for key, choices in (("source", ("pi_tui", "manual")),
+                         ("decision", ("approved", "timeout_approved", "feedback", "cancelled")),
+                         ("risk", ("ordinary", "high"))):
+        if not isinstance(data.get(key), str) or data[key] not in choices:
+            return None, "plan-review %s must be one of %s" % (key, ", ".join(choices))
+    for key in ("steps", "risks"):
+        items = data.get(key)
+        if not isinstance(items, list) or not 1 <= len(items) <= 3 or not all(text(x, 3, 1000) for x in items):
+            return None, "plan-review %s needs 1-3 meaningful strings (3-1000 characters each)" % key
+    for key in ("interacted", "displayed"):
+        if type(data.get(key)) is not bool:
+            return None, "plan-review %s must be a boolean" % key
+    if _num(data.get("elapsed_ms")) is None:
+        return None, "plan-review elapsed_ms must be a finite nonnegative number"
+    if "approval_quote" in data and not text(data["approval_quote"], 2, 2000):
+        return None, "plan-review approval_quote must be the meaningful exact user approval quote"
+    if not isinstance(st, dict) or data["run_id"] != (st.get("run_id") or st.get("started_at")):
+        return None, "plan-review run_id does not match the current run"
+    if data["workflow"] != st.get("workflow"):
+        return None, "plan-review workflow does not match the current run"
+    state_path = data.get("state_path")
+    if (not isinstance(state_path, str) or not 1 <= len(state_path) <= 4096 or "\x00" in state_path
+            or not os.path.isabs(state_path) or os.path.realpath(state_path) != os.path.realpath(STATE)):
+        return None, "plan-review state_path must identify this run's absolute state path"
+
+    def timestamp(value):
+        if not isinstance(value, str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", value):
+            raise ValueError("expected an ISO timestamp with timezone")
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+
+    try:
+        presented, resolved, started = [timestamp(v) for v in
+                                      (data.get("presented_at"), data.get("resolved_at"), st.get("started_at"))]
+    except (ValueError, OverflowError):
+        return None, "plan-review timestamps (including run start) must be valid ISO timestamps with timezone"
+    if not started <= presented <= resolved <= dt.datetime.now(dt.timezone.utc):
+        return None, "plan-review timestamps must be ordered: run start <= presented <= resolved <= now"
+    if data["decision"] not in ("approved", "timeout_approved"):
+        return None, "plan-review %s does not authorize implementation; revise feedback and request fresh review" % data["decision"]
+    if data["decision"] == "timeout_approved":
+        if (data["source"] != "pi_tui" or data["risk"] != "ordinary" or st.get("tier") == "T3"
+                or data["interacted"] or not data["displayed"] or data["elapsed_ms"] < 15000
+                or (resolved - presented).total_seconds() < 15):
+            return None, "plan-review timeout needs an ordinary, non-T3 Pi plan displayed untouched for at least 15 seconds"
+    elif data["source"] == "pi_tui":
+        if not data["displayed"] or not data["interacted"]:
+            return None, "plan-review explicit Pi approval needs displayed=true and interacted=true"
+    elif not text(data.get("approval_quote"), 2, 2000):
+        return None, "plan-review manual approval needs the meaningful exact user approval_quote"
+    rec = dict(data, kind="plan-review", path=os.path.abspath(path), bytes=len(blob),
+               sha256=hashlib.sha256(blob).hexdigest()[:16])
+    return rec, None
+
+
+def final_verification_module():
+    # Resolve relative to the real executable, including symlinked wf installs.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("wf_final_verification", os.path.join(HERE, "final_verification.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_final_verification(evidence, st):
+    try:
+        return final_verification_module().validate_receipt(evidence, st, load_config() or {}, ROOT), None
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError) as exc:
+        return None, "final verification refused: %s" % exc
+
+
+def cmd_final_verify(a):
+    try:
+        module = final_verification_module()
+        repo = module.repository(a.repo)
+        if a.describe:
+            base = module.resolve_base(repo, a.base)
+            print(json.dumps({"repo": str(repo), "base": base, "required_sources": module.required_sources(repo, load_config() or {}, ROOT, base),
+                              "checks": sorted(module.CHECKS), "rule_categories": sorted(module.RULES)}, indent=2))
+            return 0
+        if not a.manifest or not a.output:
+            die("final-verify needs --manifest and --output (or use --describe)")
+        path = module.run_checks(require_state(), repo, a.manifest, a.output, load_config() or {}, ROOT)
+        print(json.dumps({"receipt": path}) if a.as_json else path)
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError) as exc:
+        if a.as_json:
+            print(json.dumps({"refused": True, "reason": str(exc)}))
+        else:
+            sys.stderr.write("REFUSED: %s\n" % exc)
+        return GATE_REFUSED
+
+
+def check_evidence(phase, evidence, st=None):
+    """Return (record, refusal). `record` describes what was accepted."""
+    kind = evidence_kind(phase)
+    if kind == "none":
+        return ({"kind": kind, "text": evidence} if evidence else None), None
+    if not evidence:
+        return None, ("gate '%s' needs evidence (%s). Pass --evidence <file|text>, or "
+                      "--override \"<why>\" if a human accepted it without." % (phase["id"], kind))
+    if kind == "plan-review":
+        return check_plan_review(evidence, st)
+    if kind == "final-verification":
+        return check_final_verification(evidence, st)
+    rec = {"kind": kind}
+    if kind == "worktree":
+        path = os.path.abspath(os.path.expanduser(evidence.strip()))
+        if not os.path.isdir(path):
+            return None, ("gate '%s' needs the worktree's path (the directory `wt` printed); "
+                          "for a change outside a code repo, `--override \"<why>\"`" % phase["id"])
+        try:
+            gd, cd, top, inside = [subprocess.check_output(
+                ["git", "-C", path, "rev-parse", "--path-format=absolute", x],
+                stderr=subprocess.DEVNULL).decode().strip()
+                for x in ("--git-dir", "--git-common-dir", "--show-toplevel", "--is-inside-work-tree")]
+        except Exception:
+            return None, "%s is not inside a git working tree" % path
+        if inside != "true":
+            return None, "%s is inside git's metadata, not a working tree" % path
+        if os.path.realpath(gd) == os.path.realpath(cd):
+            return None, ("%s is a repository's main checkout, not a worktree. Make one with the repo's own "
+                          "worktree command (`wf config` → `repos.<name>.worktree`), or `%s/wt <branch>` "
+                          "run from inside the repo" % (path, HERE))
+        repos = ((load_config() or {}).get("repos") or {})
+        match = None
+        for name, r in repos.items():
+            rp = repo_path(r)
+            try:
+                rc = subprocess.check_output(["git", "-C", rp, "rev-parse", "--path-format=absolute",
+                                              "--git-common-dir"], stderr=subprocess.DEVNULL).decode().strip()
+            except Exception:
+                continue
+            if os.path.realpath(rc) == os.path.realpath(cd):
+                match = (name, r)
+        if repos and not match:
+            return None, ("%s is a worktree of %s, which is not a code repo in `wf config` → `repos` (%s). "
+                          "For a change outside those repos, `--override \"<why>\"`"
+                          % (top, os.path.dirname(cd), ", ".join(sorted(repos))))
+        layouts = ([match[1].get("worktree_path")] + list(match[1].get("worktree_paths") or [])
+                   if match and isinstance(match[1], dict) else [])
+        layouts = [x for x in layouts if "{branch}" in str(x or "")]
+        if layouts:
+            # the repo's own command lays worktrees out a particular way (imports depend on it)
+            # a PR's head branch may hold a `/` (the repo's command exempts those), so {branch} spans dirs
+            pats = [re.escape(os.path.expanduser(x)).replace(re.escape("{branch}"), ".+") for x in layouts]
+            if not any(re.fullmatch(p, os.path.realpath(top)) or re.fullmatch(p, top) for p in pats):
+                return None, ("%s was not made by %s's own worktree command (`%s`, which puts it at %s); "
+                              "make it that way so the repo's layout and prep hold"
+                              % (top, match[0], match[1].get("worktree"), match[1]["worktree_path"]))
+        rec.update({"path": top, "repo": os.path.dirname(cd)})
+        return rec, None
+    if os.path.isdir(os.path.expanduser(evidence)):
+        return None, "evidence %s is a directory; name the file" % evidence
+    is_file = os.path.isfile(evidence)
+    if not is_file and PATHISH.match(evidence.strip()):
+        # A typo'd or missing path must not pass as "inline text".
+        return None, "evidence file %s does not exist" % evidence
+    if is_file:
+        with open(evidence, "rb") as fh:
+            blob = fh.read()
+        if not blob.strip():
+            return None, "evidence file %s is empty" % evidence
+        rec.update({"path": os.path.abspath(evidence), "bytes": len(blob),
+                    "sha256": hashlib.sha256(blob).hexdigest()[:16]})
+    if kind == "file":
+        if not is_file:
+            return None, ("gate '%s' needs the file this phase produced (its path), not text"
+                          % phase["id"])
+        rules = phase.get("file_rules") or {}
+        cfg = load_config() or {}
+        under = cfg.get(rules.get("under")) if rules.get("under") else None
+        if under and not os.path.realpath(evidence).startswith(os.path.realpath(under) + os.sep):
+            return None, "the file must be in `%s` (%s)" % (rules["under"], under)
+        if rules.get("name") and not re.search(rules["name"], os.path.basename(evidence)):
+            return None, "the file name must match %s" % rules["name"]
+        text = blob.decode("utf-8", "replace")
+        lacking = [x for x in rules.get("contains") or [] if x not in text]
+        if lacking:
+            return None, "the file lacks %s" % ", ".join(repr(x) for x in lacking)
+        unfilled = [x for x in rules.get("not_contains") or [] if x in text]
+        if unfilled:
+            return None, "the file still has template placeholders (%s)" % ", ".join(repr(x) for x in unfilled)
+        return rec, None
+    if kind == "any":
+        if not is_file:
+            if len(evidence.strip()) < 12:
+                return None, "inline evidence is too thin; name the command and its result"
+            rec["text"] = evidence.strip()
+        return rec, None
+    if not is_file:
+        return None, "gate '%s' needs a findings JSON file, not text" % phase["id"]
+    items, err = load_findings(evidence)
+    if err:
+        return None, err
+    counts = {}
+    for f in items:
+        s = str(f["severity"]).lower()
+        counts[s] = counts.get(s, 0) + 1
+    rec["counts"] = counts
+    rec["findings"] = len(items)
+    rec["reviewers"] = reviewers_of(evidence, items, phase)
+    if kind == "findings-clean":
+        limit = SEV_RANK.get(str(phase.get("max_open_severity", "low")).lower(), 1)
+        above = [f for f in items if SEV_RANK[str(f["severity"]).lower()] > limit]
+
+        def status(f):
+            return str(f.get("status") or "open").strip().lower()
+        # "fixed" is not a closure here: the fixer never marks its own pass. A fix shows up as
+        # the finding's ABSENCE from a fresh reviewer's next findings file.
+        fixed = [f for f in above if status(f) == "fixed"]
+        blocking = [f for f in above if status(f) not in CLOSED]
+        unexplained = [f for f in above
+                       if status(f) in ("dismissed", "wontfix", "rejected", "duplicate")
+                       and not str(f.get("reason") or "").strip()]
+        if fixed:
+            return None, ("%d finding(s) above %s are marked fixed in this file. Re-dispatch a "
+                          "fresh reviewer and pass with ITS findings; a fixed finding should not "
+                          "appear there." % (len(fixed), phase.get("max_open_severity", "low")))
+        if blocking:
+            return None, ("%d open finding(s) above %s. Fix them and re-dispatch a fresh reviewer "
+                          "(`wf iterate --evidence <new findings>`), or mark them escalated for "
+                          "the human." % (len(blocking), phase.get("max_open_severity", "low")))
+        if unexplained:
+            return None, ("%d dismissed/rejected/duplicate finding(s) above %s have no `reason`"
+                          % (len(unexplained), phase.get("max_open_severity", "low")))
+        rec["escalated"] = sum(1 for f in items if status(f) == "escalated")
+    if kind == "findings-verified":
+        bad = [f for f in items if str(f.get("verdict", "")).upper() not in VERDICTS]
+        if bad:
+            return None, ("%d finding(s) lack a verdict (CONFIRMED | PLAUSIBLE | REJECTED). A "
+                          "separate fresh-context verifier must try to reproduce each one."
+                          % len(bad))
+        rec["verdicts"] = dict((v, sum(1 for f in items if str(f.get("verdict")).upper() == v))
+                               for v in sorted(VERDICTS))
+        # Every finding the review recorded needs a verdict; dropping them is not verifying.
+        prior = [e.get("findings") for e in ((st or {}).get("evidence") or {}).values()
+                 if isinstance(e, dict) and e.get("findings") is not None
+                 and e.get("kind") in ("findings", "findings-clean")]
+        prior += list(((st or {}).get("iter_findings") or {}).values())
+        if prior and len(items) < max(prior):
+            return None, ("this file has %d finding(s) but the review recorded %d. Keep every "
+                          "finding and give it a verdict (REJECTED ones included)."
+                          % (len(items), max(prior)))
+        # The verdicts must be on the findings the review recorded, and must carry the
+        # verifier's own work: a reproduction for CONFIRMED, a reason for the others.
+        keys = {}
+        for ks in ((st or {}).get("review_keys") or {}).values():
+            keys = merge_fingerprints(keys, ks)
+        have = {}
+        for f in items:
+            have.setdefault(finding_key(f), []).append(f)
+        missing = [k for k in keys if len(have.get(k, [])) < len(keys[k])]
+        if missing:
+            return None, ("%d reviewed finding(s) are missing or reworded in this file (e.g. %r). "
+                          "Keep each finding's file, line and claim as the review wrote them and "
+                          "add the verdict." % (len(missing), missing[0]))
+        sev = lambda f: SEV_RANK[str(f["severity"]).lower()]
+        lowered = []
+        for k, prior in keys.items():
+            got = sorted(have[k], key=sev, reverse=True)
+            for g, p0 in zip(got, sorted(prior, key=lambda x: -x["sev"])):
+                if sev(g) < p0["sev"] and not str(g.get("severity_note") or "").strip():
+                    lowered.append(k)
+        if lowered:
+            return None, ("%d finding(s) had their severity lowered without a `severity_note` (e.g. %r)"
+                          % (len(lowered), lowered[0]))
+        prior_ev = dict((k, set(x["ev"] for x in v)) for k, v in keys.items())
+        unproven = [k for k, fs in have.items() for f in fs
+                    if str(f.get("verdict")).upper() == "CONFIRMED" and _evhash(f) in prior_ev.get(k, ())]
+        if unproven:
+            return None, ("%d CONFIRMED finding(s) still carry the reviewer's evidence (e.g. %r). "
+                          "CONFIRMED means reproduced: put the verifier's command and its output "
+                          "in `evidence`." % (len(unproven), unproven[0]))
+        unexplained = [k for k, fs in have.items() for f in fs
+                       if str(f.get("verdict")).upper() in ("PLAUSIBLE", "REJECTED")
+                       and not str(f.get("verdict_note") or f.get("reason") or "").strip()
+                       and (k not in keys or _evhash(f) in prior_ev.get(k, ()))]
+        if unexplained:
+            return None, ("%d PLAUSIBLE/REJECTED finding(s) give no reason (e.g. %r). Say why it "
+                          "could not be reproduced, or what was observed instead, in `verdict_note`."
+                          % (len(unexplained), unexplained[0]))
+    return rec, None
+
+
+# ───────────────────────────── workspace config ─────────────────────────────
+def load_config():
+    cfg = load_json(CONFIG, None)
+    if cfg is None:
+        return None
+    base = os.path.dirname(os.path.abspath(CONFIG))
+
+    def pathy(v):
+        p = os.path.expanduser(v.split("#", 1)[0])
+        return ("/" in p or p.startswith((".", "~")) or bool(re.search(r"\.[A-Za-z0-9]{1,6}$", p))
+                or os.path.exists(os.path.join(base, p)))
+
+    def res(v):
+        if isinstance(v, str) and v and "://" not in v and pathy(v):
+            p = v.split("#", 1)[0]
+            p = os.path.expanduser(p)
+            return os.path.normpath(p if os.path.isabs(p) else os.path.join(base, p)) + (
+                ("#" + v.split("#", 1)[1]) if "#" in v else "")
+        if isinstance(v, list):
+            return [res(x) for x in v]
+        if isinstance(v, dict):
+            return dict((k, res(x)) for k, x in v.items())
+        return v
+    # Globs and tool descriptions look like paths but are not files on this machine.
+    literal = ("tier_path_signals", "external_reviewers", "ticket_prefixes", "whiteboard")
+
+    def res_map(v):  # codebase_map: resolve its paths, keep its command templates as text
+        return dict((k, (x if k in ("impact", "freshness") else res(x))) for k, x in v.items())
+
+    def res_repos(v):  # repos: resolve each path, keep commands and hook scripts as written
+        return dict((k, (dict((kk, (res(x) if kk in ("path", "worktree_path") else x)) for kk, x in r.items())
+                         if isinstance(r, dict) else res(r))) for k, r in v.items())
+
+    def res_existing(v):  # prose map (external_reviewers): resolve only values that are real files
+        return dict((k, (res(x) if isinstance(x, str) and "\n" not in x and " " not in x
+                         and os.path.exists(os.path.join(base, os.path.expanduser(x))) else x))
+                    for k, x in v.items())
+    out = dict((k, (res_map(v) if (k == "codebase_map" and isinstance(v, dict)) else
+                    res_existing(v) if (k == "external_reviewers" and isinstance(v, dict)) else
+                    res_repos(v) if (k == "repos" and isinstance(v, dict)) else
+                    res(v) if not (k.startswith("_") or k in literal) else v))
+               for k, v in cfg.items())
+    out["_path"] = os.path.abspath(CONFIG)
+    return out
+
+
+def repo_path(v):
+    """A `repos` entry is a path, or {"path": ..., "worktree": ..., "worktree_path": ...}."""
+    return (v.get("path") or "") if isinstance(v, dict) else (v or "")
+
+
+def rename_sides(f):
+    """numstat writes renames as `old => new` or `pre/{old => new}/post`; size both sides."""
+    m = re.match(r"^(.*)\{(.*) => (.*)\}(.*)$", f)
+    if m:
+        pre, old, new, post = m.groups()
+        return [re.sub("//+", "/", pre + x + post) for x in (old, new)]
+    if " => " in f:
+        return f.split(" => ", 1)
+    return [f]
+
+
+def norm_path(f, repo, cfg):
+    """Repo-relative, no leading ./ . Absolute paths are made relative to --repo or to any
+    repo the workspace config names, so root-anchored globs still match."""
+    f = f.strip()
+    if os.path.isabs(os.path.expanduser(f)):
+        f = os.path.realpath(os.path.expanduser(f))
+        roots = [repo] if repo else []
+        roots += [repo_path(v) for v in ((cfg or {}).get("repos") or {}).values()]
+        for r in roots:
+            r = os.path.realpath(os.path.expanduser(r))
+            if f.startswith(r + os.sep):
+                return os.path.relpath(f, r)
+        # a worktree (implement builds in one) is its own repo root
+        d = os.path.dirname(f)
+        while d and not os.path.isdir(d):
+            d = os.path.dirname(d)
+        try:
+            top = subprocess.check_output(["git", "-C", d, "rev-parse", "--show-toplevel"],
+                                          stderr=subprocess.DEVNULL).decode().strip()
+            if top and f.startswith(os.path.realpath(top) + os.sep):
+                return os.path.relpath(f, os.path.realpath(top))
+        except Exception:
+            pass
+    while f.startswith("./"):
+        f = f[2:]
+    if not repo and os.path.exists(f) and not os.path.isabs(f):
+        # typed relative to a subdirectory: re-anchor at the repo root so path signals match
+        absf = os.path.realpath(f)
+        try:
+            top = subprocess.check_output(["git", "-C", os.path.dirname(absf) or ".", "rev-parse",
+                                           "--show-toplevel"], stderr=subprocess.DEVNULL).decode().strip()
+            if top and absf.startswith(os.path.realpath(top) + os.sep):
+                return os.path.relpath(absf, os.path.realpath(top))
+        except Exception:
+            pass
+    return f
+
+
+def glob_to_re(pat):
+    out, i = "", 0
+    while i < len(pat):
+        c = pat[i]
+        if pat.startswith("**/", i):
+            out += "(?:.*/)?"
+            i += 3
+            continue
+        if pat.startswith("**", i):
+            out += ".*"
+            i += 2
+            continue
+        out += {"*": "[^/]*", "?": "[^/]"}.get(c, re.escape(c))
+        i += 1
+    return re.compile("^" + out + "$")
+
+
+# ───────────────────────────── commands ─────────────────────────────
+def cmd_list(a):
+    ws = load_defs()
+    tiers = load_tiers()
+    if a.as_json:
+        print(json.dumps({"workflows": [
+            {"name": n, "description": w.get("description", ""), "when": w.get("when", ""),
+             "writesCode": bool(w.get("writes_code")), "phases": len(phases_of(w)),
+             "loops": sum(1 for p in phases_of(w) if p.get("loop")),
+             "tiers": allowed_tiers(w, tiers)}
+            for n, w in sorted(ws.items())]}, indent=2))
+        return 0
+    d = defs_dir()
+    rel = os.path.relpath(d)
+    print("workflows (%s)\n" % (d if rel.startswith("..") else rel))
+    print("%-16s %-6s %-6s %-12s %s" % ("NAME", "PHASES", "LOOPS", "TIERS", "USE WHEN"))
+    for n, w in sorted(ws.items()):
+        loops = sum(1 for p in phases_of(w) if p.get("loop"))
+        when = w.get("when", "")
+        print("%-16s %-6d %-6d %-12s %s" % (n, len(phases_of(w)), loops,
+                                            ",".join(allowed_tiers(w, tiers)), when[:62]))
+    print("\nnext: wf tier --range <base>...HEAD --repo <path>  |  wf past <name> --tier T --like \"<task>\""
+          "  |  wf start <name> --tier T --task \"...\" --estimate \"<low>-<high>\"")
+    return 0
+
+
+def cmd_show(a):
+    ws = load_defs()
+    w = ws.get(a.name)
+    if not w:
+        die("no such workflow: %s (have: %s)" % (a.name, ", ".join(sorted(ws))))
+    if a.as_json:
+        print(json.dumps(w, indent=2))
+        return 0
+    tiers = load_tiers()
+    tier = resolve_tier(w, a.tier, tiers) if a.tier else None
+    print("%s — %s\n" % (w["name"], w.get("description", "")))
+    print("use when : %s" % w.get("when", ""))
+    print("edits code: %s" % ("yes" if w.get("writes_code") else "no"))
+    print("tiers    : %s%s" % (", ".join(allowed_tiers(w, tiers)),
+                               ("   (showing %s)" % tier) if tier else ""))
+    if w.get("delegates_to"):
+        print("delegates : %s" % w["delegates_to"])
+    if w.get("refuse_if"):
+        print("\nREFUSES if any of these hold:")
+        for r in w["refuse_if"]:
+            print("  - %s" % r)
+    print("\nphases:")
+    for i, p in enumerate(phases_of(w, tier), 1):
+        mx, until = loop_of(p, tier)
+        marks = []
+        if p.get("gate"):
+            marks.append("gate:%s" % evidence_kind(p))
+        if mx:
+            marks.append("loop x%d" % mx)
+        if p.get("fresh_context"):
+            marks.append("fresh context")
+        if p.get("human"):
+            marks.append("HUMAN")
+        if p.get("tiers") and not tier:
+            marks.append("only " + ",".join(p["tiers"]))
+        tag = ("  [%s]" % ", ".join(marks)) if marks else ""
+        print("  %d. %s%s" % (i, p["id"], tag))
+        if until:
+            print("       until: %s" % until)
+    print("\non budget exhausted: %s" % w.get("on_exhausted", "(unspecified)"))
+    print("\nnext: wf past %s --tier <T> --like \"<task>\"  |  wf start %s --tier <T> --task \"...\" "
+          "--estimate \"<low>-<high>\"" % (w["name"], w["name"]))
+    return 0
+
+
+def cmd_tier(a):
+    tiers = load_tiers()
+    cfg = load_config() or {}
+    files, added, deleted = list(a.files or []), a.added or 0, a.deleted or 0
+    renamed_from = []  # old side of a rename: matched for signals, not counted as a file
+    if a.range:
+        repo = os.path.expanduser(a.repo or ".")
+        try:
+            out = subprocess.check_output(["git", "-C", repo, "diff", "--numstat", a.range],
+                                          stderr=subprocess.STDOUT).decode()
+        except Exception as e:
+            die("git diff failed for %s in %s: %s" % (a.range, repo, e))
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3:
+                ad, de, f = parts
+                sides = rename_sides(f)
+                files.extend(sides)
+                renamed_from.extend(sides[:-1])
+                added += int(ad) if ad.isdigit() else 0
+                deleted += int(de) if de.isdigit() else 0
+    files = [norm_path(f, a.repo, cfg) for f in files]
+    renamed_from = set(norm_path(f, a.repo, cfg) for f in renamed_from)
+    counted = [f for f in files if f not in renamed_from]
+    if not files and not a.signals:
+        die("nothing to size: give --range/--repo, --files, or --signals")
+    sigs = dict((k, list(v)) for k, v in (tiers.get("path_signals") or {}).items())
+    for k, v in (cfg.get("tier_path_signals") or {}).items():
+        sigs.setdefault(k, []).extend(v)
+    order = tiers["order"]
+    found = []  # (tier, reason)
+    for t in ("T3", "T2"):
+        for pat in sigs.get(t, []):
+            rx = glob_to_re(pat)
+            hits = [f for f in files if rx.match(f)]
+            if hits:
+                found.append((t, "path %s matches %s" % (pat, ", ".join(hits[:3]))))
+    # Signals are judgments the agent made from the tier rubric, written "T3:auth" or
+    # "T2:llm-text". An unprefixed signal counts as T3: when unsure, size up, never down.
+    for s in [x.strip() for x in (a.signals or "").split(",") if x.strip()]:
+        m = re.match(r"^(T[0-3]):(.*)$", s, re.I)
+        found.append(((m.group(1).upper() if m else "T3"), "signal: %s" % (m.group(2) if m else s)))
+    size = tiers.get("size", {})
+    lines = added + deleted
+    # Docs means prose for humans. Prompt files an LLM reads (SKILL.md, AGENTS.md, CLAUDE.md)
+    # and anything executable or a dependency list are not docs, wherever they live.
+    docs_only = bool(counted) and all(
+        re.search(r"\.(md|rst|adoc)$", f)
+        and not re.search(r"(^|/)(SKILL|AGENTS|CLAUDE|GEMINI)\.md$|(^|/)(agents|commands|prompts|skills)/", f)
+        for f in files)
+    if counted:
+        if not docs_only and (lines > size.get("T1_max_lines", 150) or len(counted) > size.get("T1_max_files", 3)):
+            found.append(("T2", "%d lines across %d files" % (lines, len(counted))))
+        elif not docs_only or lines > size.get("T0_max_lines", 20):
+            found.append(("T1", "%d lines across %d files%s" % (
+                lines, len(counted), "" if docs_only else ", touches code")))
+        else:
+            found.append(("T0", "docs only, %d lines" % lines))
+    level = max([t for t, _r in found] or ["T0"], key=order.index)
+    reasons = ["%s: %s" % (t, r) for t, r in sorted(found, key=lambda x: -order.index(x[0]))]
+    res = {"suggested": level, "label": tiers.get("tiers", {}).get(level, {}).get("label"),
+           "files": len(counted), "added": added, "deleted": deleted, "reasons": reasons,
+           "process": tiers.get("tiers", {}).get(level, {}).get("process"),
+           "rule": "Raise freely; going below the suggestion needs a stated reason."}
+    if a.as_json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print("suggested tier: %s (%s) — %d files, +%d/-%d" % (level, res["label"], len(counted),
+                                                          added, deleted))
+    for r in reasons:
+        print("  - %s" % r)
+    print("process (for a code change): %s" % res["process"])
+    print("rule: %s" % res["rule"])
+    print("next: wf past <workflow> --tier %s --like \"<task>\", then your own range   (a PR review stays in pr-review and a plan in "
+          "project-plan at every tier; `wf show <workflow> --tier %s` lists their phases)" % (level, level))
+    return 0
+
+
+def cmd_estimate(a):
+    if a.history:
+        rows = []
+        notes = run_notes()
+        for e in read_log():
+            if e.get("event") != "done" or not (est_of(e) or _num(e.get("estimate_min"), positive=True)):
+                continue
+            r = est_of(e)
+            # only known fields, cleaned, so --json stays valid JSON whatever a row holds
+            rows.append({"workflow": str(e.get("workflow")), "tier": e.get("tier") if isinstance(e.get("tier"), str) else None,
+                         "task": str(e.get("task") or ""),
+                         "started_at": e.get("started_at") if isinstance(e.get("started_at"), str) else None,
+                         "actual_min": _num(e.get("actual_min")),
+                         "estimate": dict(zip(("lo", "hi", "by"), r)) if r else None,
+                         "estimate_min": _num(e.get("estimate_min"), positive=True),
+                         "predicted": _pred(e.get("predicted")), "retro": e.get("retro") is True,
+                         "notes": notes.get(_run_key(e), []) if _run_key(e) else [],
+                         "hit": hit_of(e), "estimateBy": r[2] if r else None})
+        if a.as_json:
+            print(json.dumps({"runs": rows, "track": track_record()}, indent=2))
+            return 0
+        if not rows:
+            print("no finished runs with an estimate yet (log: %s)" % LOG)
+            return 0
+        print("%-14s %-4s %-24s %9s %5s  %s" % ("WORKFLOW", "TIER", "ESTIMATE (by)", "ACTUAL", "HIT", "TASK"))
+        tally = {}
+        for e in rows:
+            act, r = _num(e.get("actual_min")), est_of(e)
+            # runs from before 2026-11-04 without a range show wf's raw phase plan
+            ecell = ("%s (%s)" % (fmt_est(r), "you" if r[2] == "agent" else "wf")) if r else (
+                "plan %s (wf)" % fmt_min(e["estimate_min"]))
+            if e["hit"]:
+                t = tally.setdefault(r[2], [0, 0])
+                t[0] += e["hit"] == "yes"
+                t[1] += 1
+            flag = "  [left out: recorded after the work?]" if act is not None and is_retro(e) else ""
+            print("%-14s %-4s %-24s %9s %5s  %s%s" % (
+                e.get("workflow"), e.get("tier"), ecell, fmt_min(act), e["hit"] or "",
+                str(e.get("task") or "")[:50], flag))
+            for n in e["notes"]:
+                print("%s note: %s" % (" " * 20, " / ".join(str(n).splitlines())))
+        for by, label in (("agent", "your estimates"), ("wf", "wf-computed estimates (before 2026-11-04)")):
+            if by in tally:
+                print("%s inside their range: %d of %d" % (label, tally[by][0], tally[by][1]))
+        return 0
+    if not a.name:
+        die("usage: wf estimate <name> [--tier T] [--like \"task\"]  |  wf estimate --history")
+    ws = load_defs()
+    w = ws.get(a.name) or die("no such workflow: %s" % a.name)
+    tiers = load_tiers()
+    tier = resolve_tier(w, a.tier, tiers)
+    rows, _total, _unknown = estimate_rows(w, tier)
+    v = past_view(w["name"], tier, a.like, a.n)
+    if a.as_json:
+        print(json.dumps({"workflow": w["name"], "tier": tier, "phases": rows, "past": v}, indent=2))
+        return 0
+    print("%s at %s: %s" % (w["name"], tier, phase_line(rows)))
+    print("wf does not compute a time estimate: decide the range yourself from the task and these past runs,")
+    print("tell the user, then `wf start %s --tier %s --estimate \"<low>-<high>\" --basis \"<why>\"`." % (w["name"], tier))
+    print("")
+    print_past(v)
+    return 0
+
+
+def cmd_past(a):
+    """Finished runs and how long they took, for the agent to estimate from."""
+    # a workflow renamed or removed since still has its runs in the log
+    if a.name and a.name not in load_defs() and not any(
+            e.get("event") == "done" and e.get("workflow") == a.name for e in read_log()):
+        die("no such workflow, and no runs of it in the log: %s" % a.name)
+    v = past_view(a.name, a.tier, a.like, a.n, a.full)
+    if a.as_json:
+        print(json.dumps(v, indent=2))
+        return 0
+    print_past(v, a.full)
+    return 0
+
+
+def cmd_note(a):
+    """Attach a note to this session's run, whatever its status, else (a fresh session) to the
+    newest finished run in the shared log: why it ran long or short, so the history explains
+    its outliers."""
+    st = load_state()
+    if not (isinstance(st, dict) and st.get("started_at")):
+        done = [e for e in read_log() if e.get("event") == "done" and e.get("started_at")]
+        st = done[-1] if done else die("no run to attach a note to")
+    append_log({"event": "note", "workflow": st.get("workflow"), "started_at": st["started_at"],
+                "note": a.text})
+    print("noted on %s (started %s)" % (st.get("workflow"), st["started_at"]))
+    if st.get("status") not in (None, "active", "done"):
+        print("  this run is %s, not finished, so --history (finished runs) won't list it"
+              % st.get("status"))
+    return 0
+
+
+def cmd_config(a):
+    cfg = load_config()
+    if cfg is None:
+        msg = {"config": None, "path": os.path.abspath(CONFIG),
+               "note": "no workspace config; workflows fall back to defaults"}
+        print(json.dumps(msg, indent=2) if a.as_json else
+              "no workspace config at %s (workflows fall back to defaults)" % msg["path"])
+        return 0
+    if a.as_json:
+        print(json.dumps(cfg, indent=2))
+        return 0
+    print("workspace config: %s" % cfg["_path"])
+    for k, v in cfg.items():
+        if k.startswith("_"):
+            continue
+        vals = v if isinstance(v, list) else [v]
+        for x in vals:
+            if isinstance(x, str) and x.startswith("/"):
+                ok = os.path.exists(x.split("#", 1)[0])
+                print("  %-18s %s%s" % (k, x, "" if ok else "   (MISSING)"))
+            elif not isinstance(x, (dict, list)):
+                print("  %-18s %s" % (k, x))
+        if isinstance(v, dict):
+            for sk, sv in sorted(v.items()):
+                if isinstance(sv, str) and sv.startswith("/"):
+                    ok = os.path.exists(sv.split("#", 1)[0])
+                    print("  %-18s %s%s" % ("%s.%s" % (k, sk), sv, "" if ok else "   (MISSING)"))
+                elif isinstance(sv, (str, int, float)):
+                    print("  %-18s %s" % ("%s.%s" % (k, sk), sv))
+                elif sv is None:
+                    print("  %-18s null" % ("%s.%s" % (k, sk)))
+                else:
+                    print("  %-18s (%d entries; --json for all)" % ("%s.%s" % (k, sk), len(sv)))
+    return 0
+
+
+def cmd_start(a):
+    ws = load_defs()
+    w = ws.get(a.name)
+    if not w:
+        die("no such workflow: %s (have: %s)" % (a.name, ", ".join(sorted(ws))))
+    prev = load_state()
+    if isinstance(prev, dict) and prev.get("status") in OPEN_STATUSES and not a.force:
+        die("a run is still open (%s, %s, phase %s). Finish it, `wf abort --note \"why\"`, or --force."
+            % (_line(prev.get("workflow"), 40), _line(prev.get("status"), 20), _line(prev.get("phase"), 40)), 1)
+    tiers = load_tiers()
+    tier = resolve_tier(w, a.tier, tiers)
+    ph = phases_of(w, tier)
+    rows, _total, _unknown = estimate_rows(w, tier)
+    estimate = start_estimate(a, w, tier, bool(ph))
+    st = {
+        "run_id": str(uuid.uuid4()),
+        "workflow": w["name"],
+        "task": a.task or "",
+        "tier": tier,
+        "tier_explicit": bool(a.tier),
+        "status": "active",
+        "phase_index": 0,
+        "phase": ph[0]["id"] if ph else None,
+        "phases": [p["id"] for p in ph],
+        "iterations": {},
+        "evidence": {},
+        "overrides": [],
+        "estimate": estimate,
+        "started_at": now(),
+    }
+    if not ph:  # this tier runs none of the workflow's phases: nothing to do
+        st["status"] = "done"
+    save_state(st)
+    append_log({"event": "start", "workflow": w["name"], "task": st["task"], "tier": tier,
+                "phase": st["phase"], "estimate": estimate})
+    if a.as_json:
+        print(json.dumps(st, indent=2))
+        return 0
+    print("started %s at %s%s" % (w["name"], tier, (" — " + st["task"]) if st["task"] else ""))
+    if not a.tier:
+        print("  (no --tier given: defaulted to %s. Size it with `wf tier`.)" % tier)
+    print("  state: %s" % STATE)
+    print("  phases: %s" % phase_line(rows))
+    if estimate:
+        print("  your estimate: %s%s" % (fmt_est((estimate["lo"], estimate["hi"])),
+                                         ("  (basis: %s)" % estimate["basis"]) if estimate.get("basis") else ""))
+        print("  %s" % track_line(track_record()))
+        print("Tell the user this estimate before starting work.")
+    else:
+        print("  no estimate recorded (a shell run; an agent must pass %s)" % ESTIMATE_USAGE)
+    return cmd_next(a)
+
+
+def start_estimate(a, w, tier, has_phases):
+    """The agent's own range for this run, parsed, or a refusal before anything is written. An
+    agent session (Claude Code or Pi) must give one; a human shell may skip it."""
+    if a.estimate:
+        try:
+            lo, hi = parse_estimate(a.estimate)
+        except ValueError as e:
+            die("--estimate: %s" % e)
+        return {"lo": lo, "hi": hi, "basis": (a.basis or "").strip() or None, "by": "agent"}
+    if not session_id() or not has_phases:
+        return None
+    print("wf start needs your time estimate: %s." % ESTIMATE_USAGE, file=sys.stderr)
+    print("You decide it from the task and the record below; wf only keeps the record. Tell the user the "
+          "range, then start with --estimate (and --basis \"<which past runs or what drives it>\").\n",
+          file=sys.stderr)
+    out = sys.stdout
+    sys.stdout = sys.stderr
+    try:
+        print_past(past_view(w["name"], tier, a.task))
+    finally:
+        sys.stdout = out
+    sys.exit(1)
+
+
+def _next_payload(st, w):
+    identity = {"run_id": st.get("run_id") or st["started_at"],
+                "state_path": os.path.realpath(STATE), "status": st.get("status"), "tier": st.get("tier")}
+    p = current_phase(st, w)
+    if p is None:
+        return dict(identity, done=True, workflow=w["name"])
+    tier = st.get("tier")
+    mx, until = loop_of(p, tier)
+    used = st.get("iterations", {}).get(p["id"], 0)
+    ph = run_phases(st, w)
+    kind = evidence_kind(p)
+    pass_cmd = "wf pass" + (" --evidence <%s>" % {"any": "file|text", "file": "the file this phase wrote",
+                                                  "worktree": "the worktree path", "plan-review": "receipt.json"}.get(
+        kind, "findings.json") if kind != "none" else "")
+    it_cmd = "wf iterate --evidence <findings.json>" if kind.startswith("findings") else "wf iterate"
+    if mx and used + 1 >= mx and p.get("on_budget") == "advance":
+        it_cmd += " (last pass: moves on, marked not converged)"
+    return {
+        **identity,
+        "done": False,
+        "workflow": w["name"],
+        "task": st.get("task", ""),
+        "phase": p["id"],
+        "phaseNumber": st.get("phase_index", 0) + 1,
+        "phaseCount": len(ph),
+        # harness CLIs are not on PATH in a vault-scoped install: name them by absolute path
+        "do": p.get("do", "").replace("{bin}", HERE),
+        "gate": bool(p.get("gate")),
+        "evidence": kind,
+        "freshContext": bool(p.get("fresh_context")),
+        "human": bool(p.get("human")),
+        "loop": ({"used": used, "max": mx, "remaining": mx - used, "until": until}
+                 if mx else None),
+        "commands": (([pass_cmd, it_cmd] if mx and used + 1 >= mx else ([it_cmd] if mx else []) + [pass_cmd])
+                     + ["wf fail"]),
+        "parkedAt": st.get("parked_at"),
+        "unconverged": st.get("unconverged") or [],
+        "overEstimate": over_estimate_line(st, worked_min(st)),
+    }
+
+
+def cmd_next(a):
+    st = require_state()
+    ws = load_defs()
+    w = ws.get(st["workflow"]) or die("workflow definition missing: %s" % st["workflow"])
+    pay = _next_payload(st, w)
+    stopped = st.get("status") not in ("active", "done") and not pay["done"]
+    if getattr(a, "as_json", False):
+        if stopped:
+            pay["status"] = st.get("status")
+            pay["commands"] = ["wf status", "wf fail" if st.get("status") == "exhausted" else "wf abort"]
+        print(json.dumps(pay, indent=2))
+        return 1 if stopped else 0
+    if stopped:
+        print("%s: %s at phase %s. Nothing to pass or iterate; see `wf status` for guidance,"
+              " then %s." % (w["name"], st.get("status"), pay.get("phase"),
+                             "`wf fail --note ...` to escalate" if st.get("status") == "exhausted"
+                             else "`wf abort`"))
+        return 1
+    if pay["done"]:
+        print("%s: complete (status %s)" % (w["name"], st.get("status")))
+        print("next: wf list")
+        return 0
+    print("")
+    print("[%s%s]  phase %d/%d: %s" % (w["name"], ("@" + pay["tier"]) if pay["tier"] else "",
+                                       pay["phaseNumber"], pay["phaseCount"], pay["phase"]))
+    if pay["task"]:
+        print("task: %s" % pay["task"])
+    if pay.get("overEstimate"):
+        print(pay["overEstimate"])
+    if pay.get("parkedAt"):
+        print("PARKED since %s: run `wf resume` before working (parked time is not counted)" % pay["parkedAt"])
+    if pay.get("unconverged"):
+        print("did not converge: %s (say so in the report)" % ", ".join(pay["unconverged"]))
+    flags = []
+    if pay["gate"]:
+        flags.append("GATE: evidence=%s" % pay["evidence"])
+    if pay["freshContext"]:
+        flags.append("FRESH CONTEXT")
+    if pay["human"]:
+        flags.append("HUMAN GATE")
+    if flags:
+        print("      (%s)" % " · ".join(flags))
+    print("")
+    print("  %s" % pay["do"])
+    if pay["loop"]:
+        lp = pay["loop"]
+        print("")
+        print("  loop: pass %d of %d  (%d left)" % (lp["used"] + 1, lp["max"],
+                                                    lp["remaining"]))
+        print("  until: %s" % lp["until"])
+    print("")
+    print("next: %s" % "  |  ".join(pay["commands"]))
+    return 0
+
+
+def cmd_iterate(a):
+    st = require_state()
+    if st.get("status") != "active":
+        die("run is %s, not active (`wf status`). `wf abort` it or `wf start` a new one."
+            % st.get("status"), 1)
+    unpark(st)
+    ws = load_defs()
+    w = ws[st["workflow"]]
+    p = current_phase(st, w)
+    if p is None:
+        die("run already complete")
+    mx, until = loop_of(p, st.get("tier"))
+    if not mx:
+        die("phase '%s' has no loop; use `wf pass` or `wf fail`" % p["id"])
+    rec = None
+    if a.evidence:
+        kind = evidence_kind(p)
+        if kind.startswith("findings"):
+            items, err = load_findings(a.evidence) if os.path.isfile(a.evidence) else (
+                None, "findings evidence must be a file")
+            if err:
+                die(err, GATE_REFUSED)
+            counts = {}
+            for f in items:
+                s = str(f["severity"]).lower()
+                counts[s] = counts.get(s, 0) + 1
+            rec = {"path": os.path.abspath(a.evidence), "findings": len(items), "counts": counts,
+                   "reviewers": reviewers_of(a.evidence, items, p)}
+            seen = st.setdefault("iter_findings", {})
+            seen[p["id"]] = max(seen.get(p["id"], 0), len(items))
+            ik = st.setdefault("iter_keys", {})
+            ik[p["id"]] = merge_fingerprints(ik.get(p["id"]), fingerprints(items))
+        else:
+            rec = {"path": os.path.abspath(a.evidence)} if os.path.isfile(a.evidence) \
+                else {"text": a.evidence}
+    elif p.get("gate"):
+        sys.stderr.write("warning: no --evidence on a gate loop pass; record what this pass found\n")
+    used = st.get("iterations", {}).get(p["id"], 0) + 1
+    st.setdefault("iterations", {})[p["id"]] = used
+    save_state(st)
+    append_log({"event": "iterate", "phase": p["id"], "iteration": used, "max": mx,
+                "note": a.note or "", "evidence": rec})
+    if used >= mx and p.get("on_budget") == "advance" and a.evidence:
+        # A review that has not converged still has findings worth verifying and writing up.
+        st.setdefault("unconverged", []).append(p["id"])
+        save_state(st)
+        sys.stderr.write("budget used on '%s' (%d/%d) without converging: moving on with these "
+                         "findings; say so in the report.\n" % (p["id"], used, mx))
+        a.note = ((a.note or "") + " [budget used, not converged]").strip()
+        a.override = None
+        return cmd_pass(a)
+    if used >= mx:
+        st["status"] = "exhausted"
+        save_state(st)
+        append_log({"event": "exhausted", "phase": p["id"], "iteration": used})
+        msg = w.get("on_exhausted", "Stop and escalate to the human.")
+        if getattr(a, "as_json", False):
+            print(json.dumps({"phase": p["id"], "iteration": used, "max": mx,
+                              "exhausted": True, "onExhausted": msg}, indent=2))
+        else:
+            print("loop budget EXHAUSTED on '%s' after %d/%d passes." % (p["id"], used, mx))
+            print("")
+            print("  %s" % msg)
+            print("")
+            print("A budget hit is a signal, not an obstacle. Do not raise it to force a pass.")
+            print("next: wf fail --note \"...\"   (or wf abort)")
+        return 3
+    if getattr(a, "as_json", False):
+        print(json.dumps({"phase": p["id"], "iteration": used, "max": mx,
+                          "remaining": mx - used, "until": until}, indent=2))
+        return 0
+    print("pass %d of %d recorded on '%s' (%d left)" % (used, mx, p["id"], mx - used))
+    return cmd_next(a)
+
+
+def cmd_pass(a):
+    st = require_state()
+    if st.get("status") != "active":
+        die("run is %s, not active (`wf status`). `wf abort` it or `wf start` a new one."
+            % st.get("status"), 1)
+    ws = load_defs()
+    w = ws[st["workflow"]]
+    p = current_phase(st, w)
+    if p is None:
+        die("run already complete")
+    unpark(st)
+    # New runs freeze final_verify into their phase list; old runs remain unchanged.
+    phase_ids = [phase["id"] for phase in run_phases(st, w)]
+    if "final_verify" in phase_ids and phase_ids.index(p["id"]) > phase_ids.index("final_verify"):
+        previous = st.get("evidence", {}).get("final_verify", {})
+        if previous.get("kind") != "override":
+            checked, refusal = check_final_verification(previous.get("path", ""), st)
+            if not refusal and checked.get("sha256") != previous.get("sha256"):
+                refusal = "accepted receipt changed; rerun final verification"
+            if refusal:
+                st["phase"] = "final_verify"
+                st["phase_index"] = phase_ids.index("final_verify")
+                save_state(st)
+                append_log({"event": "refused", "phase": p["id"], "reason": refusal,
+                            "rewound_to": "final_verify", "run": st.get("started_at")})
+                if getattr(a, "as_json", False):
+                    print(json.dumps({"refused": True, "phase": "final_verify", "reason": refusal}))
+                else:
+                    sys.stderr.write("REFUSED: %s; returned to final_verify.\n" % refusal)
+                return GATE_REFUSED
+    override = (a.override or "").strip()
+    if p.get("gate") and override:
+        if len(override) < 10:
+            die("--override needs a real reason (who accepted it, and why)", GATE_REFUSED)
+        rec = {"kind": "override", "reason": override}
+        st.setdefault("overrides", []).append({"phase": p["id"], "reason": override, "ts": now()})
+        sys.stderr.write("OVERRIDE recorded on gate '%s': %s\n" % (p["id"], override))
+    else:
+        rec, refusal = check_evidence(p, a.evidence, st)
+        if refusal:
+            append_log({"event": "refused", "phase": p["id"], "reason": refusal, "run": st.get("started_at")})
+            if getattr(a, "as_json", False):
+                print(json.dumps({"refused": True, "phase": p["id"], "reason": refusal}, indent=2))
+            else:
+                sys.stderr.write("REFUSED: %s\n" % refusal)
+            return GATE_REFUSED
+    if rec:
+        st.setdefault("evidence", {})[p["id"]] = rec
+        if rec.get("kind") in ("findings", "findings-clean") and rec.get("path"):
+            items, _ = load_findings(rec["path"])
+            if items is not None:
+                fp = fingerprints(items)
+                if rec.get("kind") == "findings":  # a review of someone else's code: nothing is fixed between passes
+                    fp = merge_fingerprints((st.get("iter_keys") or {}).get(p["id"]), fp)
+                st.setdefault("review_keys", {})[p["id"]] = fp
+    # `run` (the run's start time) ties the event to this run, so `wf audit` never mixes in another
+    # run's passes or refusals from the same session or a shell (2026-11-04)
+    append_log({"event": "pass", "phase": p["id"], "note": a.note or "", "evidence": rec, "run": st.get("started_at")})
+    # pass times live in the run itself (the shared log is per workspace), for `wf audit`
+    st.setdefault("passes", []).append({"phase": p["id"], "ts": now()})
+    st["phase_index"] = st.get("phase_index", 0) + 1
+    ph = run_phases(st, w)
+    if st["phase_index"] >= len(ph):
+        st["phase"] = None
+        st["status"] = "done"
+        unpark(st)
+        actual = worked_min(st)
+        st["actual_min"] = actual
+        retro = looks_retro(st, actual)
+        save_state(st)
+        append_log({"event": "done", "workflow": w["name"], "tier": st.get("tier"),
+                    "task": st.get("task", ""), "started_at": st.get("started_at"),
+                    "estimate": st.get("estimate"),
+                    # pre-2026-11-04 runs (resumed after the upgrade) keep their wf-computed fields
+                    "estimate_min": st.get("estimate_min"), "predicted": st.get("predicted"),
+                    "actual_min": actual,
+                    "overrides": len(st.get("overrides") or []), "retro": retro})
+        r = est_of(st)
+        hit = None if retro else hit_of(dict(st, actual_min=actual))
+        if getattr(a, "as_json", False):
+            print(json.dumps({"workflow": w["name"], "status": "done",
+                              "estimate": dict(zip(("lo", "hi", "by"), r)) if r else None,
+                              "hit": hit, "actualMin": actual}, indent=2))
+        else:
+            print("'%s' passed — %s complete. %s, actual %s.%s" % (
+                p["id"], w["name"], ("Your estimate %s" % fmt_est(r)) if r and r[2] == "agent" else
+                ("Estimate %s" % fmt_est(r)) if r else "No estimate recorded",
+                fmt_min(actual), "" if not hit else
+                (" Inside the range." if hit == "yes" else
+                 " %s the range: say why with `wf note \"...\"` so the history explains it."
+                 % ("Over" if hit == "over" else "Under"))))
+            if retro:
+                print("note: phases were passed seconds apart%s, so this run is flagged as recorded after "
+                      "the work and left out of the record's timings. If the work happened before "
+                      "`wf start`, start the workflow first next time: the estimate is meant to come "
+                      "before the work." % (" in under %d%% of the estimate" % int(RETRO_RATIO * 100) if r else ""))
+            if st.get("overrides"):
+                print("Overrides to report: %d (wf status)" % len(st["overrides"]))
+            print("next: wf status  |  wf estimate --history")
+        return 0
+    st["phase"] = ph[st["phase_index"]]["id"]
+    save_state(st)
+    if not getattr(a, "as_json", False):
+        extra = ""
+        if rec and rec.get("escalated"):
+            extra = "  (%d escalated finding(s): they must appear in the report)" % rec["escalated"]
+        print("'%s' passed.%s" % (p["id"], extra))
+    return cmd_next(a)
+
+
+def cmd_fail(a):
+    st = require_state()
+    if st.get("status") not in ("active", "exhausted"):
+        die("run is %s; nothing to fail" % st.get("status"), 1)
+    ws = load_defs()
+    w = ws[st["workflow"]]
+    p = current_phase(st, w)
+    st["status"] = "escalated"
+    save_state(st)
+    append_log({"event": "fail", "phase": p["id"] if p else None, "note": a.note or ""})
+    msg = w.get("on_exhausted", "Stop and escalate to the human.")
+    if getattr(a, "as_json", False):
+        print(json.dumps({"workflow": w["name"], "phase": p["id"] if p else None,
+                          "status": "escalated", "guidance": msg}, indent=2))
+        return 0
+    print("ESCALATED at '%s'." % (p["id"] if p else "?"))
+    if a.note:
+        print("  %s" % a.note)
+    print("")
+    print("  %s" % msg)
+    print("next: hand this to the human. wf abort when resolved.")
+    return 0
+
+
+def cmd_status(a):
+    st = require_state()
+    ws = load_defs()
+    w = ws.get(st["workflow"]) or {}
+    ph = run_phases(st, w)
+    if st.get("status") == "active" and w:
+        current_phase(st, w)  # re-finds the phase by id, so the markers below are right
+    # A run that stopped needs its guidance available here too: after a compaction
+    # `wf status` may be the first thing called, and "exhausted" alone is not actionable.
+    if st.get("status") in ("exhausted", "escalated"):
+        st = dict(st)
+        st["onExhausted"] = w.get("on_exhausted", "Stop and escalate to the human.")
+    elapsed = worked_min(st)
+    if getattr(a, "as_json", False):
+        out = dict(st)
+        out["elapsed_min"] = elapsed
+        print(json.dumps(out, indent=2))
+        return 0
+    print("%s — %s%s" % (st["workflow"], st.get("status"),
+                         ("  (tier %s)" % st["tier"]) if st.get("tier") else ""))
+    if st.get("task"):
+        print("task: %s" % st["task"])
+    r = est_of(st)
+    print("started: %s   estimate: %s   elapsed: %s" % (
+        st.get("started_at"), ("%s (%s)" % (fmt_est(r), "yours" if r[2] == "agent" else "wf")) if r
+        else (fmt_min(st["estimate_min"]) + " (wf plan)" if _num(st.get("estimate_min"), positive=True) else "none"),
+        fmt_min(st["actual_min"] if st.get("actual_min") is not None else elapsed)))
+    over = over_estimate_line(st, elapsed)
+    if over:
+        print(over)
+    if st.get("parked_at"):
+        print("PARKED since %s (`wf resume`)" % st["parked_at"])
+    if st.get("unconverged"):
+        print("did not converge: %s" % ", ".join(st["unconverged"]))
+    print("")
+    ev = st.get("evidence") or {}
+    for i, p in enumerate(ph):
+        cur = i == st.get("phase_index", 0)
+        mark = "->" if cur and st.get("status") == "active" else ("ok" if i < st.get("phase_index", 0) else "  ")
+        mx, _u = loop_of(p, st.get("tier"))
+        used = st.get("iterations", {}).get(p["id"], 0)
+        loop = ("  [%d/%d passes]" % (used, mx)) if mx else ""
+        e = ev.get(p["id"])
+        etxt = ""
+        if e:
+            if e.get("kind") == "override":
+                etxt = "  OVERRIDE: %s" % e["reason"][:60]
+            elif e.get("findings") is not None:
+                etxt = "  evidence: %d findings %s%s" % (e["findings"], e.get("counts") or "", (
+                    " by " + ", ".join(str(x) for x in e["reviewers"])) if isinstance(e.get("reviewers"), list) and e["reviewers"] else "")
+            elif e.get("path"):
+                etxt = "  evidence: %s" % os.path.basename(e["path"])
+            elif e.get("text"):
+                etxt = "  evidence: %s" % e["text"][:50]
+        print(" %-2s %d. %-16s%s%s" % (mark, i + 1, p["id"], loop, etxt))
+    if st.get("onExhausted"):
+        print("guidance: %s" % st["onExhausted"])
+        print("")
+    print("next: wf next")
+    return 0 if st.get("status") in ("active", "done") else 1
+
+
+def cmd_adopt(a):
+    """Move another session's run to this session (after /clear, a resume, or from a shell)."""
+    if not os.path.isfile(CONFIG):
+        die("no workspace config: runs are per directory here, nothing to adopt", 1)
+    mine = load_state()
+    if isinstance(mine, dict) and mine.get("status") in OPEN_STATUSES:
+        die("this session already has an open run (%s); finish or `wf abort --note \"why\"` it first"
+            % _line(mine.get("status"), 20), 1)
+    base = os.path.join(os.path.dirname(os.path.abspath(CONFIG)), ".wf", "sessions")
+    sid = re.sub(r"[^A-Za-z0-9._-]", "", a.session or "")
+    if not sid:
+        die("name the session to adopt from (`wf runs` lists them; `shell` for a run started "
+            "outside Claude Code)", 1)
+    src = (os.path.join(os.path.dirname(base), "state.json") if sid == "shell"
+           else os.path.join(base, sid, "state.json"))
+    if os.path.abspath(os.path.dirname(src)) == os.path.abspath(HOME_DIR):
+        die("that run is already this session's (`wf status`)", 1)
+    st = load_json(src, None)
+    if not st:
+        die("no run state for session %s" % a.session, 1)
+    # the audit reads the run's events by session; keep the sessions it came from (a shell run's events
+    # carry no session and are read anyway)
+    if sid != "shell":
+        prev = st.get("adopted_from") if isinstance(st.get("adopted_from"), list) else []
+        st["adopted_from"] = [s for s in prev if isinstance(s, str)] + [sid]
+    save_state(st)
+    os.rename(src, src + ".adopted")
+    append_log({"event": "adopt", "from": a.session, "workflow": st.get("workflow")})
+    print("adopted %s (%s) from session %s" % (_line(st.get("workflow"), 40), _line(st.get("status"), 20), sid))
+    return cmd_next(a) if st.get("status") == "active" else 0
+
+
+def _ts(v):
+    """A recorded UTC timestamp as a datetime, or None (hand-edited or foreign state must not crash)."""
+    try:
+        return dt.datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ") if isinstance(v, str) else None
+    except ValueError:
+        return None
+
+
+def _ago(v):
+    t = _ts(v)
+    return fmt_min((_utcnow() - t).total_seconds() / 60.0) if t else "?"
+
+
+def open_runs():
+    """Every unfinished run in this workspace, this session's included, newest activity first:
+    [{session, this, workflow, tier, status, parked, phase, step, steps, task, idle_min, estimate}].
+    A run left open by a session that ended is otherwise invisible: a new session gets a new id
+    and its own state slot (2026-11-04: the user asked for a reminder about unfinished runs)."""
+    found = [(sid, st, False) for sid, st in other_session_runs()]
+    mine = load_state()
+    if isinstance(mine, dict) and mine.get("status") in OPEN_STATUSES:
+        found.append((session_id() or "shell", mine, True))
+    out = []
+    for sid, st, this in found:
+        if not isinstance(st, dict):
+            continue
+        ids = st.get("phases") if isinstance(st.get("phases"), list) else []
+        idx = st.get("phase_index") if isinstance(st.get("phase_index"), int) else 0
+        upd = _ts(st.get("updated_at")) or _ts(st.get("started_at"))
+        r = est_of(st)
+        ok_idx = ids and 0 <= idx < len(ids)
+        out.append({"session": _line(sid), "this": this, "workflow": _line(st.get("workflow") or "?", 40),
+                    "tier": _line(st["tier"], 8) if isinstance(st.get("tier"), str) else None,
+                    "status": _line(st.get("status")), "parked": bool(st.get("parked_at")),
+                    "phase": _line(st.get("phase") or "?", 40), "step": idx + 1 if ok_idx else None,
+                    "steps": len(ids) if ok_idx else None,
+                    "task": _line(st.get("task") or "", 200),
+                    "idle_min": round((_utcnow() - upd).total_seconds() / 60.0, 1) if upd else None,
+                    "estimate": fmt_est(r) if r else None})
+    out.sort(key=lambda x: x["idle_min"] if x["idle_min"] is not None else float("inf"))
+    return out
+
+
+def run_label(r):
+    step = ("%d/%d " % (r["step"], r["steps"])) if r["steps"] else ""
+    state = "parked" if r["parked"] else r["status"]
+    return "%s%s at %s%s (%s)" % (r["workflow"], (" " + r["tier"]) if r["tier"] else "", step, r["phase"], state)
+
+
+def cmd_runs(a):
+    runs = open_runs()
+    if getattr(a, "as_json", False):
+        print(json.dumps({"runs": runs, "count": len(runs)}, indent=2))
+        return 0
+    if not runs:
+        print("no unfinished runs in this workspace")
+        print("next: wf list  |  wf start <name>")
+        return 0
+    print("%d unfinished run(s), most recently active first" % len(runs))
+    print("  %-46s %-10s %-14s %s" % ("RUN", "IDLE", "SESSION", "TASK"))
+    for r in runs:
+        sid = r["session"]  # never cut: `wf adopt` needs the whole id
+        print("  %-46s %-10s %-14s %s" % (
+            run_label(r)[:46],
+            fmt_min(r["idle_min"]) if r["idle_min"] is not None else "?",
+            (sid + "*") if r["this"] else sid,
+            r["task"] if getattr(a, "full", False) else r["task"][:60]))
+    if any(r["this"] for r in runs):
+        print("  * this session's run: `wf next` to continue (escalated: `wf abort --note \"why\"` once resolved), "
+              "`wf park` or `wf abort --note \"why\"` to set it down")
+    if any(not r["this"] for r in runs):
+        print("next: wf adopt <session> (then `wf next` to finish it, or `wf abort --note \"why\"` to close it)"
+              + ("  |  --full for whole task names" if not getattr(a, "full", False) else ""))
+    return 0
+
+
+AUDIT_BURST_S = 60     # a gated phase passed this soon after the previous pass is worth a look
+AUDIT_THIN_CHARS = 40  # inline 'any' evidence shorter than this names no command and result
+
+
+def run_events(st):
+    """This run's events from the shared workspace log: this session's (or session-less), at or after
+    the start. Used for refusals, and for pass times of runs started before `passes` was recorded."""
+    t0 = _ts(st.get("started_at"))
+    sids = {None, session_id()}
+    if isinstance(st.get("adopted_from"), list):
+        sids |= {s for s in st["adopted_from"] if isinstance(s, str)}
+    out = []
+    for e in read_log():
+        t = _ts(e.get("ts"))
+        if not (t0 and t and t >= t0 and isinstance(e.get("session"), (str, type(None))) and e.get("session") in sids):
+            continue
+        # since 2026-11-04 pass/refused events name their run; older lines fall back to session + time
+        if "run" in e and e.get("run") != st.get("started_at"):
+            continue
+        out.append(e)
+    return out
+
+
+def audit_packet(st, w):
+    """Facts about how this run was walked, for a process auditor. wf checks what it can check
+    mechanically (timing, evidence hashes, overrides, refusals, loop use); whether the evidence is TRUE
+    is the auditor's job (rerun the tests, read the diff), because wf cannot know."""
+    ph = run_phases(st, w)
+    events = run_events(st)
+    # pass times: the log's, overlaid by the state's own record (`passes`, kept since 2026-11-04). A run
+    # begun before then has only some phases in `passes`, so the log fills the rest.
+    passes = [{"phase": e.get("phase"), "ts": e.get("ts")} for e in events if e.get("event") == "pass"]
+    passes += st.get("passes") if isinstance(st.get("passes"), list) else []
+    when = {}
+    for p in passes:
+        if isinstance(p, dict) and isinstance(p.get("phase"), str):
+            when[p["phase"]] = p.get("ts")
+    ev = st.get("evidence") if isinstance(st.get("evidence"), dict) else {}
+    iters = st.get("iterations") if isinstance(st.get("iterations"), dict) else {}
+    rows, flags = [], []
+    prev = _ts(st.get("started_at"))
+    burst = []
+    for p in ph:
+        pid = p["id"]
+        t = _ts(when.get(pid))
+        gap = round((t - prev).total_seconds(), 1) if (t and prev) else None
+        if t:
+            prev = t
+        e = ev.get(pid) if isinstance(ev.get(pid), dict) else {}
+        row = {"phase": pid, "gate": bool(p.get("gate")), "kind": p.get("evidence") if p.get("gate") else None,
+               "passed_at": when.get(pid) if t else None, "gap_s": gap,
+               "loops": "%s/%s" % (iters.get(pid, 0), loop_of(p, st.get("tier"))[0]) if loop_of(p, st.get("tier"))[0] else None,
+               "evidence": None, "evidence_state": None}
+        if e.get("kind") == "override":
+            row["evidence"] = "OVERRIDE: %s" % _line(e.get("reason"), 300)
+            flags.append("OVERRIDE on '%s': %s" % (pid, _line(e.get("reason"), 300)))
+        elif e.get("path"):
+            path = str(e["path"])
+            row["evidence"] = _line(path)
+            if e.get("kind") == "worktree" or os.path.isdir(path):
+                row["evidence_state"] = "exists" if os.path.isdir(path) else "MISSING"
+            elif not os.path.lexists(path):
+                row["evidence_state"] = "MISSING"
+            elif not os.path.isfile(path):
+                row["evidence_state"] = "NOT A FILE"  # a FIFO or device: reading it could hang
+            elif isinstance(e.get("sha256"), str):
+                try:
+                    h = hashlib.sha256()
+                    with open(path, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+                    row["evidence_state"] = "unchanged" if h.hexdigest()[:16] == e["sha256"] else "CHANGED"
+                except (OSError, IOError):
+                    row["evidence_state"] = "UNREADABLE"
+            if row["evidence_state"] in ("MISSING", "CHANGED", "NOT A FILE", "UNREADABLE"):
+                flags.append("EVIDENCE %s since '%s' passed: %s" % (row["evidence_state"], pid, _line(path)))
+            if e.get("findings") is not None:
+                rv = e.get("reviewers") if isinstance(e.get("reviewers"), list) else []
+                who = [_line(x, 60) for x in rv if isinstance(x, str)]
+                row["evidence"] += "  (%s findings%s)" % (_line(e.get("findings"), 12), (" by " + ", ".join(who)) if who else ", NO REVIEWER NAMED")
+                if not who and p.get("fresh_context"):
+                    flags.append("NO REVIEWER NAMED in the findings for fresh-context phase '%s'" % pid)
+        elif e.get("text"):
+            txt = _line(e["text"])
+            row["evidence"] = "text: %s" % txt
+            # thin matters only where a gate takes free text (`any`); an ungated phase's note is just a note
+            if p.get("gate") and p.get("evidence") == "any" and len(txt) < AUDIT_THIN_CHARS:
+                flags.append("THIN evidence on '%s' (%d chars, no file): %s" % (pid, len(txt), txt))
+        if p.get("gate") and p.get("evidence") != "worktree" and gap is not None and gap < AUDIT_BURST_S:
+            burst.append(pid)
+        rows.append(row)
+    if burst:
+        flags.append("FAST: gated phase(s) passed under %ds after the previous pass: %s" % (AUDIT_BURST_S, ", ".join(burst)))
+    refused = [e for e in events if e.get("event") == "refused"]
+    if refused:
+        flags.append("REFUSED %d time(s) before passing: %s" % (len(refused), "; ".join(
+            "%s: %s" % (_line(e.get("phase"), 40), _line(e.get("reason"), 80)) for e in refused[:5])))
+    if isinstance(st.get("unconverged"), list) and st["unconverged"]:
+        flags.append("DID NOT CONVERGE: %s" % ", ".join(_line(x, 40) for x in st["unconverged"]))
+    r = est_of(st)
+    return {"workflow": _line(st.get("workflow") or "?", 40),
+            "tier": _line(st["tier"], 8) if isinstance(st.get("tier"), str) else None,
+            "task": _line(st["task"], 300) if st.get("task") else None,
+            "started_at": _line(st.get("started_at"), 30) if st.get("started_at") else None, "elapsed_min": worked_min(st),
+            "estimate": fmt_est(r) if r else None, "phases": rows, "flags": flags,
+            "not_yet_passed": [x["phase"] for x in rows if not x["passed_at"]]}
+
+
+def cmd_audit(a):
+    st = require_state()
+    try:
+        w = load_defs().get(st.get("workflow")) or {}
+        pk = audit_packet(st, w)
+    except Exception as e:  # a hand-edited state the packet cannot read: say so, do not traceback
+        die("cannot build the audit packet from this run's state (%s: %s); the auditor should read %s "
+            "and the log directly" % (type(e).__name__, _line(e, 120), STATE), 3)
+    if getattr(a, "as_json", False):
+        print(json.dumps(pk, indent=2))
+        return 0
+    print("AUDIT PACKET  %s %s  (%s)" % (pk["workflow"], pk["tier"] or "", _line(st.get("status"), 20)))
+    print("task: %s" % (pk["task"] or "-"))
+    print("started %s   elapsed %s   estimate %s" % (pk["started_at"], fmt_min(pk["elapsed_min"]), pk["estimate"] or "none"))
+    print("")
+    print("  %-16s %-9s %-8s %-6s %s" % ("PHASE", "PASSED", "GAP", "LOOPS", "EVIDENCE"))
+    for x in pk["phases"]:
+        gap = "-" if x["gap_s"] is None else ("%ds" % x["gap_s"] if x["gap_s"] < 120 else fmt_min(x["gap_s"] / 60.0))
+        state = (" [%s]" % x["evidence_state"]) if x["evidence_state"] and x["evidence_state"] != "unchanged" else ""
+        print("  %-16s %-9s %-8s %-6s %s%s" % (x["phase"], (x["passed_at"] or "-")[11:19] or "-", gap, x["loops"] or "",
+                                             (x["evidence"] or ("(gate: %s)" % x["kind"] if x["gate"] else ""))[:90], state))
+    print("")
+    print("flags (mechanical; what they mean is the auditor's call):")
+    for f in pk["flags"] or ["none"]:
+        print("  - %s" % f)
+    print("")
+    print("wf cannot check, so the auditor must: rerun the tests named as evidence and compare; read the diff"
+          " against the task (scope); check each findings file's 'fixed' claims are absent from the next pass;"
+          " check the PASSED times against the git log and file mtimes in the worktree.")
+    print("next: give this packet to a fresh `review-process` agent (the workflow's audit phase says how)")
+    return 0
+
+
+def worked_min(st):
+    """Minutes since start, minus parked time, so a review parked overnight does not log as
+    a 27-hour job and skew estimate calibration."""
+    try:
+        t0 = dt.datetime.strptime(st["started_at"], "%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return None
+    total = (_utcnow() - t0).total_seconds() / 60.0 - float(st.get("parked_min") or 0)
+    if st.get("parked_at"):
+        try:
+            total -= (_utcnow() - dt.datetime.strptime(st["parked_at"], "%Y-%m-%dT%H:%M:%SZ")
+                      ).total_seconds() / 60.0
+        except Exception:
+            pass
+    return round(max(total, 0.0), 1)
+
+
+def unpark(st):
+    if st.get("parked_at"):
+        try:
+            mins = (_utcnow() - dt.datetime.strptime(st["parked_at"], "%Y-%m-%dT%H:%M:%SZ")
+                    ).total_seconds() / 60.0
+            st["parked_min"] = round(float(st.get("parked_min") or 0) + mins, 1)
+        except Exception:
+            pass
+        st.pop("parked_at", None)
+        append_log({"event": "resume"})
+
+
+def cmd_park(a):
+    st = require_state()
+    if st.get("status") != "active":
+        die("run is %s; only an active run can be parked" % st.get("status"), 1)
+    if st.get("parked_at"):
+        print("already parked since %s (`wf resume`)" % st["parked_at"])
+        return 0
+    st["parked_at"] = now()
+    save_state(st)
+    append_log({"event": "park", "note": a.note or ""})
+    print("parked %s at %s: the clock is stopped. `wf resume` (or any pass) restarts it."
+          % (st["workflow"], st.get("phase")))
+    return 0
+
+
+def cmd_resume(a):
+    st = require_state()
+    unpark(st)
+    save_state(st)
+    return cmd_next(a)
+
+
+def cmd_abort(a):
+    st = require_state()
+    st["status"] = "aborted"
+    save_state(st)
+    append_log({"event": "abort", "note": a.note or ""})
+    print("aborted %s at phase %s" % (st["workflow"], st.get("phase")))
+    return 0
+
+
+def cmd_log(a):
+    if not os.path.exists(LOG):
+        print("no log at %s" % LOG)
+        return 2
+    lines = read_log()
+    sid = session_id()
+    if sid and not getattr(a, "all", False):
+        # the workspace log is shared by every session; show this session's events
+        lines = [e for e in lines if e.get("session") in (None, sid)]
+    if getattr(a, "as_json", False):
+        print(json.dumps(lines, indent=2))
+        return 0
+    for e in lines:
+        extra = ""
+        if e.get("iteration"):
+            extra = " (%s/%s)" % (e["iteration"], e.get("max", "?"))
+        note = ("  %s" % e["note"]) if e.get("note") else ""
+        if e.get("event") == "refused":
+            note = "  " + e.get("reason", "")
+        print("%s  %-9s %-16s%s%s" % (e.get("ts", ""), e.get("event", ""),
+                                      e.get("phase") or "", extra, note))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="wf", description="named workflows with count-based loops")
+    # A subparser's own --json default would clobber a top-level one, so park the
+    # pre-subcommand flag in a separate dest and OR them after parsing.
+    ap.add_argument("--json", action="store_true", dest="json_pre")
+    sub = ap.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
+    s = sub.add_parser("show"); s.add_argument("name"); s.add_argument("--tier")
+    s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("tier"); s.add_argument("--files", nargs="*")
+    s.add_argument("--added", type=int); s.add_argument("--deleted", type=int)
+    s.add_argument("--range"); s.add_argument("--repo"); s.add_argument("--signals")
+    s.set_defaults(fn=cmd_tier)
+    s = sub.add_parser("estimate"); s.add_argument("name", nargs="?"); s.add_argument("--tier")
+    s.add_argument("--history", action="store_true"); s.add_argument("--like")
+    s.add_argument("-n", type=int, default=8); s.set_defaults(fn=cmd_estimate)
+    s = sub.add_parser("past"); s.add_argument("name", nargs="?"); s.add_argument("--tier")
+    s.add_argument("--like"); s.add_argument("-n", type=int, default=8)
+    s.add_argument("--full", action="store_true"); s.set_defaults(fn=cmd_past)
+    s = sub.add_parser("config"); s.set_defaults(fn=cmd_config)
+    s = sub.add_parser("start"); s.add_argument("name"); s.add_argument("--task")
+    s.add_argument("--tier"); s.add_argument("--force", action="store_true")
+    s.add_argument("--estimate"); s.add_argument("--basis")
+    s.set_defaults(fn=cmd_start)
+    s = sub.add_parser("next"); s.set_defaults(fn=cmd_next)
+    s = sub.add_parser("iterate"); s.add_argument("--note"); s.add_argument("--evidence")
+    s.set_defaults(fn=cmd_iterate)
+    s = sub.add_parser("final-verify"); s.add_argument("--repo", required=True)
+    s.add_argument("--base"); s.add_argument("--describe", action="store_true")
+    s.add_argument("--manifest"); s.add_argument("--output")
+    s.set_defaults(fn=cmd_final_verify)
+    s = sub.add_parser("pass"); s.add_argument("--note"); s.add_argument("--evidence")
+    s.add_argument("--override"); s.set_defaults(fn=cmd_pass)
+    s = sub.add_parser("fail"); s.add_argument("--note"); s.set_defaults(fn=cmd_fail)
+    s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("note"); s.add_argument("text"); s.set_defaults(fn=cmd_note)
+    s = sub.add_parser("abort"); s.add_argument("--note"); s.set_defaults(fn=cmd_abort)
+    s = sub.add_parser("park"); s.add_argument("--note"); s.set_defaults(fn=cmd_park)
+    s = sub.add_parser("resume"); s.set_defaults(fn=cmd_resume)
+    s = sub.add_parser("adopt"); s.add_argument("session"); s.set_defaults(fn=cmd_adopt)
+    s = sub.add_parser("runs"); s.add_argument("--full", action="store_true"); s.set_defaults(fn=cmd_runs)
+    s = sub.add_parser("audit"); s.set_defaults(fn=cmd_audit)
+    s = sub.add_parser("log"); s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_log)
+
+    # allow --json before or after the subcommand
+    for p in sub.choices.values():
+        p.add_argument("--json", action="store_true", dest="as_json")
+
+    a = ap.parse_args(argv)
+    if not getattr(a, "cmd", None):
+        ap.print_help()
+        return 1
+    a.as_json = bool(getattr(a, "as_json", False)) or bool(getattr(a, "json_pre", False))
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

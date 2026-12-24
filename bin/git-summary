@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# git-summary - one readable summary of every git repo under a directory.
+#
+# For workspaces holding many independent repos, where `git status` in one repo tells you
+# almost nothing about the state of your work.
+#
+#   git-summary                 summarize repos under $PWD
+#   git-summary ~/work          summarize repos under a path
+#   git-summary --dirty         only repos needing attention
+#   git-summary --depth 3       how deep to search (default 2)
+#   git-summary --json          machine-readable
+#
+# Exit: 0 all clean · 1 something needs attention · 2 no repos found
+set -uo pipefail
+
+ROOT="."
+DEPTH=4
+DIRTY_ONLY=0
+AS_JSON=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dirty) DIRTY_ONLY=1; shift ;;
+    --json)  AS_JSON=1; shift ;;
+    --depth) DEPTH="${2:-2}"; shift 2 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) ROOT="$1"; shift ;;
+  esac
+done
+
+[[ -d "$ROOT" ]] || { echo "error: not a directory: $ROOT" >&2; exit 2; }
+
+mapfile -t GITDIRS < <(find "$ROOT" -maxdepth "$DEPTH" -name .git -print -prune 2>/dev/null | sort)
+
+if [[ ${#GITDIRS[@]} -eq 0 ]]; then
+  echo "No git repos under $ROOT (depth $DEPTH)."
+  echo "next: git-summary --depth 4 $ROOT"
+  exit 2
+fi
+
+NEEDS=0
+ROWS=()
+
+for gd in "${GITDIRS[@]}"; do
+  repo="$(dirname "$gd")"
+  name="$(basename "$repo")"
+
+  branch="$(git -C "$repo" branch --show-current 2>/dev/null | head -1)"
+  [[ -z "$branch" ]] && branch="$(git -C "$repo" describe --all --always 2>/dev/null | head -1)"
+  [[ -z "$branch" ]] && branch="(no commits)"
+  staged=$(git -C "$repo" diff --cached --numstat 2>/dev/null | wc -l | tr -d ' ')
+  unstaged=$(git -C "$repo" diff --numstat 2>/dev/null | wc -l | tr -d ' ')
+  untracked=$(git -C "$repo" ls-files --others --exclude-standard 2>/dev/null | wc -l | tr -d ' ')
+  stashes=$(git -C "$repo" stash list 2>/dev/null | wc -l | tr -d ' ')
+
+  ahead=0; behind=0; upstream="none"
+  if up="$(git -C "$repo" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)"; then
+    upstream="$up"
+    read -r behind ahead < <(git -C "$repo" rev-list --left-right --count "$up...HEAD" 2>/dev/null || echo "0 0")
+  fi
+
+  last="$(git -C "$repo" log -1 --format='%cr' 2>/dev/null || echo 'never')"
+  subject="$(git -C "$repo" log -1 --format='%s' 2>/dev/null | cut -c1-48 || echo '')"
+  wt=$(git -C "$repo" worktree list 2>/dev/null | wc -l | tr -d ' ')
+
+  # Attention = work that could be lost or is not yet shared. A missing upstream is
+  # normal for a local-only repo, so it is reported ('-') but does not raise the exit code.
+  flags=""
+  attention=0
+  [[ "$staged"    != "0" ]] && { flags+="S"; attention=1; }
+  [[ "$unstaged"  != "0" ]] && { flags+="M"; attention=1; }
+  [[ "$untracked" != "0" ]] && { flags+="U"; attention=1; }
+  [[ "$stashes"   != "0" ]] && { flags+="T"; attention=1; }
+  [[ "$ahead"     != "0" ]] && { flags+="^"; attention=1; }
+  [[ "$behind"    != "0" ]] && { flags+="v"; attention=1; }
+  [[ "$upstream"  == "none" ]] && flags+="-"
+  [[ -z "$flags" ]] && flags="clean"
+
+  (( attention )) && NEEDS=$((NEEDS+1))
+
+  (( DIRTY_ONLY && !attention )) && continue
+
+  if (( AS_JSON )); then
+    ROWS+=("$(printf '{"repo":"%s","branch":"%s","flags":"%s","staged":%s,"unstaged":%s,"untracked":%s,"stashes":%s,"ahead":%s,"behind":%s,"upstream":"%s","worktrees":%s,"lastCommit":"%s","subject":"%s"}' \
+      "$repo" "$branch" "$flags" "$staged" "$unstaged" "$untracked" "$stashes" "$ahead" "$behind" "$upstream" "$wt" "$last" "${subject//\"/}")")
+  else
+    ROWS+=("$(printf '%-26s %-22s %-7s %2s/%2s/%2s  %s%s  %-13s %s' \
+      "${name:0:26}" "${branch:0:22}" "$flags" "$staged" "$unstaged" "$untracked" \
+      "$( ((ahead)) && printf '+%s' "$ahead" || printf '  ')" \
+      "$( ((behind)) && printf '-%s' "$behind" || printf '  ')" \
+      "$last" "$subject")")
+  fi
+done
+
+if (( AS_JSON )); then
+  printf '{\n  "root": "%s",\n  "repoCount": %d,\n  "needAttention": %d,\n  "repos": [\n' \
+    "$ROOT" "${#GITDIRS[@]}" "$NEEDS"
+  for i in "${!ROWS[@]}"; do
+    printf '    %s%s\n' "${ROWS[$i]}" "$([[ $i -lt $((${#ROWS[@]}-1)) ]] && echo ,)"
+  done
+  printf '  ]\n}\n'
+else
+  echo "git-summary  $ROOT  (${#GITDIRS[@]} repos, $NEEDS need attention)"
+  echo
+  printf '%-26s %-22s %-7s %s\n' "repo" "branch" "flags" "stg/mod/unt  ahd/bhd  last"
+  printf '%s\n' "${ROWS[@]}"
+  echo
+  echo "flags: S=staged M=modified U=untracked T=stashed ^=ahead v=behind -=no upstream"
+  if (( NEEDS )); then
+    echo "next: git-summary --dirty $ROOT"
+  fi
+fi
+
+exit $(( NEEDS > 0 ? 1 : 0 ))

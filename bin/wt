@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# wt - a git worktree pool. Reuse idle worktrees instead of accumulating stale ones.
+#
+# Every stale worktree is debt: you forget which is which, whether an agent is still live in
+# it, and to remove it. This pools them. Claims are PID-based: a claim from a shell lasts while
+# that shell lives; a claim made by an agent ($CLAUDE_PID set) lasts while the agent process
+# lives, not just the one tool call. `wt <branch>` returns the slot that already has <branch>.
+# A slot with uncommitted changes is never reset for reuse, and `wt clean` keeps it unless told
+# to --discard-changes.
+#
+#   wt                     claim an idle worktree (or create one); prints its path
+#   wt <branch>            claim one and check out/create <branch>
+#   wt status              list every worktree with claim state
+#   wt release [path]      release a claim (default: the one containing $PWD)
+#   wt clean [--force] [--discard-changes]
+#                          remove idle worktrees (--force: claimed ones too; dirty ones only
+#                          with --discard-changes) and prune stale git metadata
+#   wt path                print the pool root for this repo
+#
+# Shell integration (so it can change your directory):
+#   wtcd() { local p; p="$(wt "$@")" && cd "$p"; }
+#
+# Env: WT_POOL_ROOT (default ~/.worktrees) · WT_MAX_SLOTS (default 8)
+# Exit: 0 ok · 1 error · 2 not a git repo · 3 pool exhausted
+set -uo pipefail
+
+POOL_ROOT="${WT_POOL_ROOT:-$HOME/.worktrees}"
+MAX_SLOTS="${WT_MAX_SLOTS:-8}"
+CLAIM=".wt-claim"
+
+die() { echo "error: $*" >&2; exit 1; }
+
+repo_root() {
+  git rev-parse --show-toplevel 2>/dev/null || return 1
+}
+
+# The main repo, even when called from inside a worktree.
+main_repo() {
+  local common
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  dirname "$common"
+}
+
+pool_dir() {
+  local main name
+  main="$(main_repo)" || return 1
+  name="$(basename "$main")"
+  echo "$POOL_ROOT/$name"
+}
+
+claim_alive() {
+  # $1 = worktree path. 0 if a live process holds it.
+  local f="$1/$CLAIM" pid
+  [[ -f "$f" ]] || return 1
+  pid="$(awk -F= '/^pid=/{print $2}' "$f" 2>/dev/null | head -1)"
+  [[ -n "$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+claim_info() {
+  local f="$1/$CLAIM"
+  [[ -f "$f" ]] || { echo ""; return; }
+  awk -F= '/^label=/{l=$2} /^session=/{s=$2} /^pid=/{p=$2} END{printf "%s pid=%s%s", l, p, (s ? " session=" substr(s,1,8) : "")}' "$f" 2>/dev/null
+}
+
+slot_dirty() {
+  [[ -n "$(git -C "$1" status --porcelain 2>/dev/null | grep -v "$CLAIM" | head -1)" ]]
+}
+
+claim_pid() { awk -F= '/^pid=/{print $2}' "$1/$CLAIM" 2>/dev/null | head -1; }
+
+# Where a NEW branch starts: origin/<branch> when it exists there (your PR branch), else the
+# freshly fetched default branch (local master is usually behind), else HEAD.
+start_point() {
+  local main="$1" b="$2" def
+  git -C "$main" remote get-url origin >/dev/null 2>&1 || { echo HEAD; return; }
+  if git -C "$main" fetch -q origin "+refs/heads/$b:refs/remotes/origin/$b" 2>/dev/null; then
+    echo "origin/$b"; return
+  fi
+  def="$(git -C "$main" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)"
+  for c in "$def" origin/main origin/master; do
+    [[ -n "$c" ]] || continue
+    git -C "$main" fetch -q origin "+refs/heads/${c#origin/}:refs/remotes/$c" 2>/dev/null || true
+    git -C "$main" rev-parse -q --verify "$c" >/dev/null 2>&1 && { echo "$c"; return; }
+  done
+  echo HEAD
+}
+
+# Track the remote branch you are continuing (origin/<branch>), never the base you branched off:
+# an upstream of origin/master makes git suggest `git push origin HEAD:master`.
+track_flag() { [[ "$1" == "origin/$2" ]] && echo --track || echo --no-track; }
+
+write_claim() {
+  local dir="$1" label="${2:-}"
+  # an agent's tool calls are short-lived shells: hold the claim for the agent process itself
+  { echo "pid=${CLAUDE_PID:-$PPID}"
+    echo "session=${CLAUDE_CODE_SESSION_ID:-}"
+    echo "since=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "label=${label}"
+  } > "$dir/$CLAIM"
+  # git reads info/exclude from the COMMON git dir, not the per-worktree one.
+  local gitdir exclude
+  gitdir="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+  exclude="$gitdir/info/exclude"
+  mkdir -p "$gitdir/info" 2>/dev/null || return 0
+  grep -qxF "$CLAIM" "$exclude" 2>/dev/null || echo "$CLAIM" >> "$exclude" 2>/dev/null || true
+}
+
+list_slots() {
+  local pd; pd="$(pool_dir)" || return 1
+  [[ -d "$pd" ]] || return 0
+  find "$pd" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort
+}
+
+slot_count() { list_slots | grep -c . || true; }
+
+cmd_status() {
+  local pd main total; pd="$(pool_dir)" || die "not in a git repo"
+  main="$(main_repo)"
+  total="$(slot_count)"
+  echo "wt  repo=$(basename "$main")  pool=$pd"
+  echo
+  if [[ "$total" -eq 0 ]]; then
+    echo "No pooled worktrees yet."
+    echo "next: wt"
+    return 0
+  fi
+  printf '%-22s %-8s %-26s %s\n' "slot" "state" "branch" "claim"
+  local used=0 idle=0 s br state info
+  while IFS= read -r s; do
+    [[ -n "$s" ]] || continue
+    br="$(git -C "$s" branch --show-current 2>/dev/null | head -1)"
+    [[ -n "$br" ]] || br="?"
+    if claim_alive "$s"; then state="in-use"; used=$((used+1)); else state="idle"; idle=$((idle+1)); fi
+    info="$(claim_info "$s")"
+    printf '%-22s %-8s %-26s %s\n' "$(basename "$s")" "$state" "${br:0:26}" "$info"
+  done < <(list_slots)
+  echo
+  echo "$used in-use, $idle idle, $total/$MAX_SLOTS slots"
+  (( idle )) && echo "next: wt clean   (removes the $idle idle worktree(s))"
+  return 0
+}
+
+cmd_claim() {
+  local branch="${1:-}"
+  # Validate before touching git, so a typo gets a clean message instead of raw git output.
+  if [[ -n "$branch" ]]; then
+    if [[ "$branch" == -* ]] || ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+      echo "error: not a valid branch name: '$branch'" >&2
+      echo "next: wt <valid-branch-name>   |   wt status" >&2
+      exit 1
+    fi
+  fi
+  local pd main; pd="$(pool_dir)" || { echo "error: not a git repo" >&2; exit 2; }
+  main="$(main_repo)"
+  mkdir -p "$pd"
+
+  local s me="${CLAUDE_PID:-$PPID}"
+  # 0. the branch already has a slot: return it (a second call, or a resumed session)
+  if [[ -n "$branch" ]]; then
+    while IFS= read -r s; do
+      [[ -n "$s" ]] || continue
+      [[ "$(git -C "$s" branch --show-current 2>/dev/null)" == "$branch" ]] || continue
+      if claim_alive "$s" && [[ "$(claim_pid "$s")" != "$me" ]]; then
+        echo "error: '$branch' is checked out in $s, claimed by live pid $(claim_pid "$s")" >&2
+        echo "next: wt status   |   wt release $s (if that process is done with it)" >&2
+        exit 1
+      fi
+      write_claim "$s" "$branch"
+      echo "$s"
+      return 0
+    done < <(list_slots)
+  fi
+
+  # 1. reuse an idle slot
+  while IFS= read -r s; do
+    [[ -n "$s" ]] || continue
+    if ! claim_alive "$s"; then
+      # never reset away someone's uncommitted work, even in an unclaimed slot
+      slot_dirty "$s" && continue
+      write_claim "$s" "$branch"
+      git -C "$s" reset --hard -q 2>/dev/null || true
+      git -C "$s" clean -qfd -e "$CLAIM" 2>/dev/null || true
+      if [[ -n "$branch" ]]; then
+        if ! git -C "$s" checkout -q "$branch" 2>/dev/null; then
+          sp="$(start_point "$main" "$branch")"
+          git -C "$s" checkout -q "$(track_flag "$sp" "$branch")" -b "$branch" "$sp" 2>/dev/null || true
+        fi
+        if [[ "$(git -C "$s" branch --show-current 2>/dev/null)" != "$branch" ]]; then
+          rm -f "$s/$CLAIM"
+          echo "error: could not check out '$branch' in $s (is it checked out in another worktree?)" >&2
+          echo "next: git worktree list   |   wt status" >&2
+          exit 1
+        fi
+      fi
+      echo "$s"
+      return 0
+    fi
+  done < <(list_slots)
+
+  # 2. no idle slot: create one
+  if [[ "$(slot_count)" -ge "$MAX_SLOTS" ]]; then
+    echo "error: all $MAX_SLOTS slots in use. Free one, or raise WT_MAX_SLOTS." >&2
+    echo "next: wt status" >&2
+    exit 3
+  fi
+  local n=1 new
+  while [[ -e "$pd/slot-$n" ]]; do n=$((n+1)); done
+  new="$pd/slot-$n"
+  local b="${branch:-wt/slot-$n-$(date +%s)}"
+  if git -C "$main" show-ref --verify --quiet "refs/heads/$b"; then
+    git -C "$main" worktree add -q "$new" "$b" >&2 || die "worktree add failed"
+  else
+    sp="$(start_point "$main" "$b")"
+    git -C "$main" worktree add -q "$(track_flag "$sp" "$b")" -b "$b" "$new" "$sp" >&2 || die "worktree add failed"
+  fi
+  write_claim "$new" "$branch"
+  echo "$new"
+}
+
+cmd_release() {
+  local target="${1:-$PWD}"
+  local top; top="$(git -C "$target" rev-parse --show-toplevel 2>/dev/null)" || die "not a git worktree: $target"
+  if [[ -f "$top/$CLAIM" ]]; then
+    rm -f "$top/$CLAIM"
+    echo "released $top"
+  else
+    echo "no claim on $top (already idle)"
+  fi
+}
+
+cmd_clean() {
+  local force=0 discard=0 a
+  for a in "$@"; do
+    case "$a" in --force) force=1 ;; --discard-changes) discard=1 ;; esac
+  done
+  local pd main; pd="$(pool_dir)" || die "not in a git repo"
+  main="$(main_repo)"
+  local removed=0 kept=0 s dirty
+  while IFS= read -r s; do
+    [[ -n "$s" ]] || continue
+    if claim_alive "$s" && (( ! force )); then
+      echo "keep $(basename "$s"): in use by a live process"
+      kept=$((kept+1)); continue
+    fi
+    if slot_dirty "$s" && (( ! discard )); then
+      echo "keep $(basename "$s"): uncommitted changes (--discard-changes to remove anyway)"
+      kept=$((kept+1)); continue
+    fi
+    git -C "$main" worktree remove --force "$s" 2>/dev/null || rm -rf "$s"
+    removed=$((removed+1))
+  done < <(list_slots)
+  git -C "$main" worktree prune 2>/dev/null || true
+  echo "removed $removed, kept $kept"
+  [[ -d "$pd" ]] && rmdir "$pd" 2>/dev/null || true
+  return 0
+}
+
+case "${1:-}" in
+  status)  shift; cmd_status "$@" ;;
+  release) shift; cmd_release "$@" ;;
+  clean)   shift; cmd_clean "$@" ;;
+  path)    pool_dir ;;
+  -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)       cmd_claim "${1:-}" ;;
+esac

@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""publish-check: keep private text out of what you publish.
+
+Scans commits (added lines, file names, messages, author and committer identities; binary files as
+text) before they reach a public remote, for:
+  - the workspace config's `private_terms` and `publish_terms` (regexes, case-insensitive; put
+    private ticket keys there, e.g. "\\bAPP-\\d": `ticket_prefixes` are for routing and often generic)
+  - built-ins: this machine's home directory path and common secret shapes
+and refuses commits that touch a personal path (.personal-paths).
+
+  publish-check --range <revs>...             scan commits, e.g. `public/main..main`; exit 1 on a hit
+  publish-check --text [FILE]                 scan text (FILE or stdin); exit 1 on a hit
+  publish-check --install-hook --remote R [--branch B]
+                                              gate every push to remote R (only branch B, default main)
+  publish-check --uninstall-hook
+  publish-check --hook                        the pre-push hook (git passes remote name and url)
+
+The hook gates a push when the remote is publish.remote by name OR by url (a second remote, or a bare
+url, for the same repository). It cannot gate `git push --no-verify` or a checkout where it was never
+installed: install it in every checkout that can push to the public repository.
+
+The workspace config is $HARNESS_CONFIG, else harness.config.json next to the harness directory; it
+never ships with the harness, so the private vocabulary is never published itself.
+Exit codes: 0 clean, 1 private text found or push refused, 2 usage or setup problem.
+"""
+import argparse
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+ZERO = "0" * 40
+MAX_SHOWN = 12
+# invisible characters hide a term from a plain regex ("Sec\u200bretCo"): every format character
+# (Unicode category Cf: zero-width, soft hyphen, bidi marks, ...) plus the combining grapheme joiner
+INVISIBLE_EXTRA = "\u034f"
+
+
+def fold(line):
+    s = unicodedata.normalize("NFKC", line)
+    return "".join(ch for ch in s if ch not in INVISIBLE_EXTRA and unicodedata.category(ch) != "Cf")
+
+# Shapes of credentials that must never be published, whatever the config says.
+SECRETS = [r"AKIA[0-9A-Z]{16}", r"gh[pousr]_[A-Za-z0-9]{30,}", r"github_pat_[A-Za-z0-9_]{20,}",
+           r"sk-ant-[A-Za-z0-9_-]{10,}", r"sk-[A-Za-z0-9]{32,}", r"xox[abpr]-[A-Za-z0-9-]{10,}",
+           r"-----BEGIN [A-Z ]*PRIVATE KEY-----", r"AIza[0-9A-Za-z_-]{35}"]
+
+
+class Refused(Exception):
+    def __init__(self, msg, code=1):
+        Exception.__init__(self, msg)
+        self.code = code
+
+
+# hooks export these (GIT_INDEX_FILE=.git/index, ...); same list as branch-sync
+REPO_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
+
+
+def git(*args, **kw):
+    env = {k: v for k, v in os.environ.items() if k not in REPO_ENV}
+    p = subprocess.run(["git"] + list(args), capture_output=True, env=env, cwd=kw.get("cwd"),
+                       input=kw.get("input"))
+    if kw.get("check", True) and p.returncode != 0:
+        raise Refused("git %s failed: %s" % (" ".join(args[:3]), p.stderr.decode("utf-8", "replace").strip()), 2)
+    return p.stdout.decode("utf-8", "replace") if kw.get("text", True) else p
+
+
+def config_path():
+    return os.environ.get("HARNESS_CONFIG") or os.path.join(os.path.dirname(ROOT), "harness.config.json")
+
+
+def load_config():
+    """(config dict, problem or None). A missing file is not a problem; an unreadable one is."""
+    path = config_path()
+    if not os.path.exists(path):
+        return {}, None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as e:
+        return {}, "%s cannot be used (%s)" % (path, e)
+    if not isinstance(cfg, dict):
+        return {}, "%s cannot be used (top level is not an object)" % path
+    return cfg, None
+
+
+def patterns(cfg):
+    """[(label, compiled regex)]; a config regex that does not compile is a setup problem, not a pass."""
+    pats = []
+    for key in ("private_terms", "publish_terms"):
+        terms = cfg.get(key) or []
+        if not isinstance(terms, list):
+            raise Refused("config %s must be a list of regexes" % key, 2)
+        for t in terms:
+            if not str(t).strip():
+                raise Refused("config %s has an empty entry, which would match every line" % key, 2)
+            try:
+                rx = re.compile(str(t), re.I)
+            except re.error as e:
+                raise Refused("config %s entry %r is not a valid regex: %s" % (key, t, e), 2)
+            if rx.search("") is not None:
+                raise Refused("config %s entry %r matches the empty string, so it would flag every line" % (key, t), 2)
+            pats.append(("%s %r" % (key, t), rx))
+    user = getpass.getuser()
+    if user and re.match(r"^[A-Za-z0-9._-]+$", user):
+        pats.append(("home path", re.compile(r"/(?:home|Users)/%s(?![A-Za-z0-9._-])" % re.escape(user))))
+    for s in SECRETS:
+        pats.append(("secret shape", re.compile(s)))
+    return pats
+
+
+def has_vocabulary(cfg):
+    return bool((cfg.get("private_terms") or []) or (cfg.get("publish_terms") or []))
+
+
+def match(line, pats):
+    """The label of the first pattern found in `line`, also after folding look-alike characters (NFKC:
+    fullwidth letters) and dropping invisible ones; else None."""
+    folded = fold(line)
+    for label, rx in pats:
+        if rx.search(line) or rx.search(folded):
+            return label
+    return None
+
+
+def scan_text(text, pats, where):
+    hits = []
+    for n, line in enumerate(text.splitlines(), 1):
+        label = match(line, pats)
+        if label:
+            hits.append({"where": "%s:%d" % (where, n), "term": label, "line": line.strip()[:160]})
+    return hits
+
+
+def scan_patch(patch, pats, where):
+    """Only lines a patch ADDS can publish something (context and removed lines are already public or
+    gone), plus every file name it touches. Headers are recognised by position, never by prefix alone:
+    inside a hunk every line starts with ' ', '+', '-' or '\\', so an added line reading "++ x" (shown
+    as "+++ x") is content, and only a new `diff --git` ends the hunk."""
+    hits, path, in_hunk = [], "?", False
+
+    def hit(label, text):
+        hits.append({"where": "%s %s" % (where, path), "term": label, "line": text.strip()[:160]})
+
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            rest = line[len("diff --git "):]
+            path = rest.split(" b/", 1)[1] if " b/" in rest else rest
+            label = match(rest, pats)
+            if label:
+                hit(label, "file name: " + rest)
+        elif not in_hunk:
+            if line.startswith("@@"):
+                in_hunk = True
+            elif line.startswith(("rename to ", "copy to ", "+++ ")):
+                label = match(line, pats)
+                if label:
+                    hit(label, "file name: " + line)
+        elif line.startswith("@@"):
+            continue
+        elif line.startswith("+"):
+            label = match(line[1:], pats)
+            if label:
+                hit(label, line[1:])
+    return hits
+
+
+def text_diff(a, b, specs=(), cwd=None):
+    """The scannable form of a diff: binary files as text, file names unquoted, no renames."""
+    return git("-c", "core.quotePath=false", "diff-tree", "-p", "-a", "--no-color", "--no-ext-diff",
+               "--no-renames", a, b, "--", ".", *specs, cwd=cwd)
+
+
+def personal_specs():
+    """Pathspecs for .personal-paths, normalised exactly as branch-sync does (one source of truth)."""
+    bs = os.path.join(HERE, "branch-sync")
+    pp = os.path.join(git("rev-parse", "--show-toplevel").strip(), ".personal-paths")
+    if not (os.path.exists(bs) and os.path.exists(pp)):
+        return []
+    from importlib.machinery import SourceFileLoader
+    mod = SourceFileLoader("branch_sync", bs).load_module()
+    specs = []
+    try:
+        with open(pp, encoding="utf-8") as fh:
+            for raw in fh:
+                s = raw.strip()
+                if s and not s.startswith("#"):
+                    specs.extend(mod.gitignore_like(s))
+    except mod.Refused as e:
+        raise Refused(str(e), 2)
+    return mod.includes(specs)
+
+
+def scan_commits(revs, pats):
+    """Every commit in `revs`: identities, message, added lines (merges against each parent)."""
+    hits = []
+    out = git("-c", "core.quotePath=false", "log", "-p", "-a", "-m", "--no-color", "--no-ext-diff", "--no-renames",
+              "--format=%x02%H%x00%an <%ae>%x00%cn <%ce>%x00%B%x03", *revs)
+    for chunk in out.split("\x02")[1:]:
+        head, _, patch = chunk.partition("\x03")
+        sha, author, committer, msg = (head.split("\x00") + ["", "", "", ""])[:4]
+        short = sha[:12]
+        hits += scan_text("%s\n%s" % (author, committer), pats, "%s identity" % short)
+        hits += scan_text(msg, pats, "%s message" % short)
+        hits += scan_patch(patch, pats, short)
+    specs = personal_specs()
+    if specs:
+        touched = git("log", "-m", "--format=%x02%h", "--name-only", *(list(revs) + ["--"] + specs))
+        for chunk in touched.split("\x02")[1:]:
+            lines = [l for l in chunk.splitlines() if l.strip()]
+            for f in lines[1:]:
+                hits.append({"where": "%s %s" % (lines[0], f), "term": "personal path (.personal-paths)", "line": f})
+    seen, unique = set(), []
+    for h in hits:
+        k = (h["where"].split(":")[0], h["term"], h["line"])
+        if k not in seen:
+            seen.add(k)
+            unique.append(h)
+    return unique
+
+
+def report(hits, what):
+    sys.stderr.write("publish-check: %d private item(s) in %s:\n" % (len(hits), what))
+    for h in hits[:MAX_SHOWN]:
+        sys.stderr.write("  %-34s %-34s %s\n" % (h["where"][:34], h["term"][:34], h["line"]))
+    if len(hits) > MAX_SHOWN:
+        sys.stderr.write("  ... and %d more (publish-check --range ... shows them all with --all)\n" % (len(hits) - MAX_SHOWN))
+
+
+def cmd_range(a, cfg):
+    hits = scan_commits(a.range, patterns(cfg))
+    if not hits:
+        print("clean: no private text in %s" % " ".join(a.range))
+        return 0
+    if a.all:
+        globals()["MAX_SHOWN"] = len(hits)
+    report(hits, " ".join(a.range))
+    return 1
+
+
+def cmd_text(a, cfg):
+    try:
+        text = open(a.text, encoding="utf-8", errors="replace").read() if a.text != "-" else sys.stdin.read()
+    except OSError as e:
+        raise Refused("cannot read %s: %s" % (a.text, e.strerror or e), 2)
+    hits = scan_text(text, patterns(cfg), a.text if a.text != "-" else "stdin")
+    if hits:
+        report(hits, "the text")
+        return 1
+    return 0
+
+
+def norm_url(u):
+    """One spelling per repository: a local path (plain or file://, with or without .git) by its real
+    path; `git@host:o/r`, `ssh://git@host/o/r` and `https://(www.)host/o/r(.git)` all as `host/o/r`,
+    lowercased (hosting services treat owner and name case-insensitively; erring toward "same repo"
+    only gates more)."""
+    u = (u or "").strip()
+    if not u:
+        return ""
+    if u.startswith("file://"):
+        u = u[len("file://"):]
+    for cand in (u, u.rstrip("/") + ".git"):
+        if os.path.exists(cand):
+            return os.path.realpath(cand)
+    u = u.rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    m = re.match(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/]+(.+)$", u)
+    if not m:
+        return u
+    host = m.group(1).lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return ("%s/%s" % (host, m.group(2))).lower()
+
+
+def public_urls(public):
+    urls = git("remote", "get-url", "--all", public, check=False).split()
+    urls += git("remote", "get-url", "--push", "--all", public, check=False).split()
+    return set(norm_url(x) for x in urls if x)
+
+
+def is_public(remote, url, public):
+    """Whether a push to `remote` (a name or a url) at `url` goes to the public repository."""
+    if not public:
+        return False
+    if remote == public:
+        return True
+    urls = public_urls(public)
+    return bool(urls) and (norm_url(url) in urls or norm_url(remote) in urls)
+
+
+def cmd_hook(extra, cfg, problem):
+    """pre-push: stdin has `<local ref> <local sha> <remote ref> <remote sha>` per ref; argv has remote, url."""
+    remote = extra[0] if extra else ""
+    url = extra[1] if len(extra) > 1 else ""
+    public = git("config", "--get", "publish.remote", check=False).strip()
+    if not is_public(remote, url, public):
+        return 0
+    branch = git("config", "--get", "publish.branch", check=False).strip() or "main"
+    if problem:
+        raise Refused("%s; refusing to push to %s until it is fixed" % (problem, public))
+    if not has_vocabulary(cfg) and git("config", "--bool", "--get", "publish.allow-unconfigured", check=False).strip() != "true":
+        raise Refused("no private_terms or publish_terms in %s, so nothing can be checked; add your vocabulary "
+                      "(or `git config publish.allow-unconfigured true`)" % config_path())
+    pats, hits = patterns(cfg), []
+    for line in sys.stdin.read().splitlines():
+        parts = line.split()
+        if len(parts) != 4:
+            continue
+        lref, lsha, rref, rsha = parts
+        if rref != "refs/heads/%s" % branch:
+            raise Refused("only %s may be pushed to %s (publish.branch); refused %s" % (branch, public, rref))
+        if lsha == ZERO:
+            raise Refused("deleting %s on %s is not done from here" % (rref, public))
+        revs = [lsha, "--not", "--remotes=%s" % public] if rsha == ZERO else ["%s..%s" % (rsha, lsha)]
+        hits += scan_commits(revs, pats)
+    if hits:
+        report(hits, "the push to %s" % public)
+        raise Refused("push refused: fix these on your own branch and rewrite the unpushed %s commits "
+                      "(`publish-check --range %s/%s..%s` lists them again)" % (branch, public, branch, branch))
+    return 0
+
+
+def cmd_install(a, remove):
+    if remove:
+        for k in ("hook.publish-check.event", "hook.publish-check.command"):
+            git("config", "--unset-all", k, check=False)
+        print("publish gate off")
+        return 0
+    if not a.remote:
+        raise Refused("--install-hook needs --remote <name of the public remote>", 2)
+    git("config", "publish.remote", a.remote)
+    git("config", "publish.branch", a.branch or "main")
+    git("config", "--replace-all", "hook.publish-check.event", "pre-push")
+    # git appends the hook's arguments (remote, url) to the LAST command; a checkout without the script
+    # must not slip through, so it refuses the push instead of skipping the check
+    git("config", "hook.publish-check.command",
+        '[ -x bin/publish-check ] || { echo "publish-check: bin/publish-check missing in this checkout; '
+        'push refused" >&2; exit 1; }; bin/publish-check --hook')
+    print("publish gate on: pushes to %s carry only %s and are scanned first" % (a.remote, a.branch or "main"))
+    cfg, problem = load_config()
+    if problem or not has_vocabulary(cfg):
+        print("note: %s" % (problem or "no private_terms/publish_terms in %s yet; pushes to %s are refused until "
+                                        "you add them" % (config_path(), a.remote)))
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="publish-check", description=__doc__.split("\n")[0])
+    ap.add_argument("--range", nargs="+", metavar="REV")
+    ap.add_argument("--all", action="store_true", help="show every hit")
+    ap.add_argument("--text", nargs="?", const="-", metavar="FILE")
+    ap.add_argument("--install-hook", action="store_true")
+    ap.add_argument("--uninstall-hook", action="store_true")
+    ap.add_argument("--remote")
+    ap.add_argument("--branch")
+    ap.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
+    a, extra = ap.parse_known_args(argv)
+    try:
+        if a.install_hook or a.uninstall_hook:
+            return cmd_install(a, a.uninstall_hook)
+        cfg, problem = load_config()
+        if a.hook:
+            return cmd_hook(extra, cfg, problem)
+        if problem:
+            raise Refused(problem, 2)
+        if a.range:
+            return cmd_range(a, cfg)
+        if a.text is not None:
+            return cmd_text(a, cfg)
+        ap.print_help(sys.stderr)
+        return 2
+    except Refused as e:
+        sys.stderr.write("publish-check: %s\n" % e)
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

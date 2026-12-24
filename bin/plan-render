@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""plan-render - turn a markdown plan into a reviewable HTML artifact.
+
+Plan review in a terminal is a wall of markdown, where the best feedback you can give is
+"that part is wrong". This renders the plan as a self-contained HTML file where every
+decision point is individually addressable, you annotate inline, and one button copies
+all your feedback back as structured markdown to paste to the agent.
+
+No server, no dependencies, no network. Annotations persist in localStorage per file.
+
+  plan-render PLAN.md                  -> PLAN.html
+  plan-render PLAN.md -o review.html
+  plan-render PLAN.md --title "Auth redesign"
+
+Markers the renderer treats as addressable decision points:
+  ## heading            -> section, gets an anchor + comment slot
+  - [ ] item            -> open decision, gets a slot
+  > DECISION: text      -> highlighted decision block, gets a slot
+  > OPTION A: text      -> option block (A/B/C...), gets a slot
+
+Exit: 0 ok · 1 bad usage · 2 input unreadable
+"""
+from __future__ import print_function
+
+import argparse
+import io
+import json
+import os
+import re
+import sys
+
+try:
+    from html import escape as _escape  # py3
+except ImportError:  # pragma: no cover - py2 fallback
+    from cgi import escape as _escape
+
+CSS = """
+:root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--fg:#e6e9ef;--dim:#9aa3b2;
+--acc:#7aa2f7;--warn:#e0af68;--ok:#9ece6a;--pick:#bb9af7}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:15px/1.65 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{display:grid;grid-template-columns:1fr 340px;gap:0;min-height:100vh}
+main{padding:34px 40px;max-width:820px}
+aside{background:var(--panel);border-left:1px solid var(--line);padding:20px;
+position:sticky;top:0;height:100vh;overflow:auto}
+h1{font-size:26px;margin:0 0 6px;letter-spacing:-.01em}
+h2{font-size:19px;margin:34px 0 10px;padding-top:14px;border-top:1px solid var(--line)}
+h3{font-size:16px;margin:22px 0 8px;color:var(--dim)}
+p,li{color:#cfd6e4}
+code{background:#1d2230;padding:1px 5px;border-radius:4px;font-size:13px}
+pre{background:#1d2230;padding:14px;border-radius:8px;overflow:auto;font-size:13px}
+pre code{background:none;padding:0}
+a{color:var(--acc)}
+.sub{color:var(--dim);font-size:13px;margin:0 0 26px}
+.node{position:relative;padding-right:34px}
+.node:hover{background:#141821;border-radius:6px}
+.pin{position:absolute;right:0;top:2px;width:24px;height:24px;border:none;cursor:pointer;
+border-radius:6px;background:#222836;color:var(--dim);font-size:13px;line-height:1}
+.pin:hover{background:var(--acc);color:#0b0e14}
+.pin.has{background:var(--warn);color:#0b0e14}
+.dec{border-left:3px solid var(--pick);background:#1a1726;padding:10px 14px;
+margin:14px 0;border-radius:0 8px 8px 0}
+.dec .tag{color:var(--pick);font-weight:600;font-size:12px;letter-spacing:.06em}
+.opt{border-left:3px solid var(--acc);background:#151d2b;padding:10px 14px;
+margin:10px 0;border-radius:0 8px 8px 0}
+.opt .tag{color:var(--acc);font-weight:600;font-size:12px;letter-spacing:.06em}
+.todo{list-style:none;padding-left:0}
+.todo li{border-left:3px solid var(--warn);background:#1e1b16;padding:8px 12px;
+margin:8px 0;border-radius:0 8px 8px 0}
+aside h4{margin:0 0 4px;font-size:13px;text-transform:uppercase;letter-spacing:.07em;
+color:var(--dim)}
+.cnt{color:var(--warn);font-weight:600}
+.cmt{background:#1d2230;border:1px solid var(--line);border-radius:8px;padding:10px;
+margin:10px 0;font-size:13px}
+.cmt .ref{color:var(--acc);cursor:pointer;font-weight:600;display:block;margin-bottom:4px}
+.cmt .txt{color:#cfd6e4;white-space:pre-wrap}
+.cmt .del{float:right;color:var(--dim);cursor:pointer;border:none;background:none}
+button.big{width:100%;padding:10px;border:none;border-radius:8px;background:var(--acc);
+color:#0b0e14;font-weight:600;cursor:pointer;margin-top:12px;font-size:14px}
+button.ghost{background:#222836;color:var(--fg)}
+textarea{width:100%;background:#12161f;color:var(--fg);border:1px solid var(--line);
+border-radius:8px;padding:9px;font:13px/1.5 inherit;resize:vertical}
+.hl{outline:2px solid var(--warn);border-radius:6px}
+.empty{color:var(--dim);font-size:13px;font-style:italic}
+@media(max-width:900px){.wrap{grid-template-columns:1fr}aside{position:static;height:auto}}
+"""
+
+JS = r"""
+const KEY = 'plan-review:' + DOC_ID;
+let notes = JSON.parse(localStorage.getItem(KEY) || '{}');
+
+function save(){ localStorage.setItem(KEY, JSON.stringify(notes)); render(); }
+
+function label(id){
+  const el = document.getElementById(id);
+  if(!el) return id;
+  const t = (el.dataset.label || el.textContent || '').trim().replace(/\s+/g,' ');
+  return t.length > 58 ? t.slice(0,58) + '…' : t;
+}
+
+function pin(id){
+  const cur = notes[id] || '';
+  const box = document.getElementById('composer');
+  box.dataset.target = id;
+  document.getElementById('composer-ref').textContent = label(id);
+  const ta = document.getElementById('composer-text');
+  ta.value = cur;
+  box.style.display = 'block';
+  ta.focus();
+}
+
+function commit(){
+  const box = document.getElementById('composer');
+  const id = box.dataset.target;
+  const v = document.getElementById('composer-text').value.trim();
+  if(v) notes[id] = v; else delete notes[id];
+  box.style.display = 'none';
+  save();
+}
+
+function drop(id){ delete notes[id]; save(); }
+
+function jump(id){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.scrollIntoView({behavior:'smooth', block:'center'});
+  el.classList.add('hl');
+  setTimeout(()=>el.classList.remove('hl'), 1400);
+}
+
+function render(){
+  const keys = Object.keys(notes);
+  document.getElementById('count').textContent = keys.length;
+  const list = document.getElementById('list');
+  if(!keys.length){
+    list.innerHTML = '<p class="empty">No comments yet. Hover any section, decision, or open '
+      + 'item and click the pin to comment on it.</p>';
+  } else {
+    list.innerHTML = keys.map(id =>
+      '<div class="cmt"><button class="del" onclick="drop(\''+id+'\')">&times;</button>'
+      + '<span class="ref" onclick="jump(\''+id+'\')">'
+      + label(id).replace(/</g,'&lt;') + '</span>'
+      + '<span class="txt">' + notes[id].replace(/</g,'&lt;') + '</span></div>'
+    ).join('');
+  }
+  document.querySelectorAll('.pin').forEach(b => {
+    b.classList.toggle('has', !!notes[b.dataset.for]);
+  });
+}
+
+function feedbackMarkdown(){
+  const keys = Object.keys(notes);
+  if(!keys.length) return '';
+  let out = '## Plan feedback: ' + DOC_TITLE + '\n\n';
+  keys.forEach((id,i) => {
+    out += (i+1) + '. **' + label(id) + '**\n   ' + notes[id].replace(/\n/g,'\n   ') + '\n\n';
+  });
+  out += '---\n' + keys.length + ' comment(s). Address each, then re-render the plan.\n';
+  return out;
+}
+
+function copyAll(){
+  const md = feedbackMarkdown();
+  if(!md){ alert('No comments to copy.'); return; }
+  const done = () => {
+    const b = document.getElementById('copybtn');
+    b.textContent = 'Copied ✓'; setTimeout(()=>b.textContent='Copy feedback for agent',1600);
+  };
+  if(navigator.clipboard && window.isSecureContext){
+    navigator.clipboard.writeText(md).then(done, () => fallback(md, done));
+  } else fallback(md, done);
+}
+
+function fallback(md, done){
+  const ta = document.createElement('textarea');
+  ta.value = md; ta.style.position='fixed'; ta.style.opacity='0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); done(); }
+  catch(e){ alert('Copy failed. Select and copy manually:\n\n' + md); }
+  document.body.removeChild(ta);
+}
+
+function clearAll(){
+  if(!Object.keys(notes).length) return;
+  if(confirm('Delete all comments on this plan?')){ notes = {}; save(); }
+}
+
+document.addEventListener('keydown', e => {
+  if(e.key === 'Escape') document.getElementById('composer').style.display = 'none';
+  if((e.metaKey||e.ctrlKey) && e.key === 'Enter') commit();
+});
+render();
+"""
+
+
+def esc(s):
+    return _escape(s, quote=True)
+
+
+def inline(s):
+    """Minimal inline markdown: code, bold, italic, links."""
+    s = esc(s)
+    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"(?<![*\w])\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", s)
+    s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', s)
+    return s
+
+
+def render(md, title):
+    out = []
+    nid = [0]
+
+    def node(html, label_text, cls=""):
+        nid[0] += 1
+        i = "n%d" % nid[0]
+        out.append(
+            '<div class="node %s" id="%s" data-label="%s">%s'
+            '<button class="pin" data-for="%s" onclick="pin(\'%s\')" '
+            'title="Comment">&#9679;</button></div>'
+            % (cls, i, esc(label_text[:120]), html, i, i)
+        )
+
+    lines = md.split("\n")
+    i = 0
+    in_code = False
+    code_buf = []
+    todo_buf = []
+
+    def flush_todo():
+        if not todo_buf:
+            return
+        for text in todo_buf:
+            node('<ul class="todo"><li>%s</li></ul>' % inline(text), text)
+        del todo_buf[:]
+
+    while i < len(lines):
+        ln = lines[i]
+        if ln.strip().startswith("```"):
+            if in_code:
+                out.append("<pre><code>%s</code></pre>" % esc("\n".join(code_buf)))
+                code_buf = []
+                in_code = False
+            else:
+                flush_todo()
+                in_code = True
+            i += 1
+            continue
+        if in_code:
+            code_buf.append(ln)
+            i += 1
+            continue
+
+        m = re.match(r"^(#{1,4})\s+(.*)$", ln)
+        if m:
+            flush_todo()
+            lvl, text = len(m.group(1)), m.group(2).strip()
+            if lvl == 1:
+                out.append("<h1>%s</h1>" % inline(text))
+            elif lvl == 2:
+                node("<h2>%s</h2>" % inline(text), text)
+            else:
+                node("<h%d>%s</h%d>" % (lvl, inline(text), lvl), text)
+            i += 1
+            continue
+
+        m = re.match(r"^>\s*(DECISION|OPTION\s+\w+|RISK|ASSUMPTION)\s*:\s*(.*)$", ln, re.I)
+        if m:
+            flush_todo()
+            tag, text = m.group(1).upper(), m.group(2)
+            j = i + 1
+            while j < len(lines) and lines[j].startswith(">") and not re.match(
+                r"^>\s*(DECISION|OPTION\s+\w+|RISK|ASSUMPTION)\s*:", lines[j], re.I
+            ):
+                text += " " + lines[j].lstrip("> ").rstrip()
+                j += 1
+            cls = "opt" if tag.startswith("OPTION") else "dec"
+            node(
+                '<div class="%s"><span class="tag">%s</span><div>%s</div></div>'
+                % (cls, esc(tag), inline(text)),
+                "%s: %s" % (tag, text),
+            )
+            i = j
+            continue
+
+        m = re.match(r"^\s*[-*]\s+\[ \]\s+(.*)$", ln)
+        if m:
+            todo_buf.append(m.group(1))
+            i += 1
+            continue
+
+        m = re.match(r"^\s*[-*]\s+\[x\]\s+(.*)$", ln, re.I)
+        if m:
+            flush_todo()
+            out.append("<ul><li>&#10003; %s</li></ul>" % inline(m.group(1)))
+            i += 1
+            continue
+
+        m = re.match(r"^\s*[-*]\s+(.*)$", ln)
+        if m:
+            flush_todo()
+            items = []
+            while i < len(lines):
+                mm = re.match(r"^\s*[-*]\s+(?!\[)(.*)$", lines[i])
+                if not mm:
+                    break
+                items.append("<li>%s</li>" % inline(mm.group(1)))
+                i += 1
+            out.append("<ul>%s</ul>" % "".join(items))
+            continue
+
+        if ln.strip() == "":
+            flush_todo()
+            i += 1
+            continue
+
+        flush_todo()
+        para = [ln]
+        i += 1
+        while i < len(lines) and lines[i].strip() and not re.match(
+            r"^(#{1,4}\s|>|\s*[-*]\s|```)", lines[i]
+        ):
+            para.append(lines[i])
+            i += 1
+        out.append("<p>%s</p>" % inline(" ".join(x.strip() for x in para)))
+
+    flush_todo()
+    if in_code and code_buf:
+        out.append("<pre><code>%s</code></pre>" % esc("\n".join(code_buf)))
+
+    return "\n".join(out), nid[0]
+
+
+HTML = u"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%(title)s &mdash; plan review</title><style>%(css)s</style></head>
+<body><div class="wrap">
+<main>
+<h1>%(title)s</h1>
+<p class="sub">%(count)d addressable point(s). Hover anything and click the pin to comment.
+Nothing leaves this file &mdash; comments live in your browser's localStorage.</p>
+%(body)s
+</main>
+<aside>
+  <h4>Comments <span class="cnt" id="count">0</span></h4>
+  <div id="list"></div>
+  <div id="composer" class="cmt" style="display:none">
+    <span class="ref" id="composer-ref"></span>
+    <textarea id="composer-text" rows="4" placeholder="What is wrong, missing, or should be
+decided differently?"></textarea>
+    <button class="big" onclick="commit()">Save &nbsp;<small>&#8984;&crarr;</small></button>
+  </div>
+  <button class="big" id="copybtn" onclick="copyAll()">Copy feedback for agent</button>
+  <button class="big ghost" onclick="clearAll()">Clear all</button>
+</aside>
+</div>
+<script>
+const DOC_ID = %(doc_id)s;
+const DOC_TITLE = %(doc_title)s;
+%(js)s
+</script>
+</body></html>
+"""
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="plan-render")
+    ap.add_argument("input", help="markdown plan file, or - for stdin")
+    ap.add_argument("-o", "--output", help="output html (default: <input>.html)")
+    ap.add_argument("--title")
+    args = ap.parse_args(argv)
+
+    if args.input == "-":
+        md = sys.stdin.read()
+        base = "plan"
+    else:
+        if not os.path.isfile(args.input):
+            sys.stderr.write("error: no such file: %s\n" % args.input)
+            return 2
+        with io.open(args.input, encoding="utf-8") as fh:
+            md = fh.read()
+        base = os.path.splitext(os.path.basename(args.input))[0]
+
+    title = args.title
+    if not title:
+        m = re.search(r"^#\s+(.+)$", md, re.M)
+        title = m.group(1).strip() if m else base.replace("-", " ").title()
+
+    # Drop the H1 we lift into the header so it isn't duplicated.
+    md_body = re.sub(r"^#\s+.+$", "", md, count=1, flags=re.M)
+    body, count = render(md_body, title)
+
+    out_path = args.output or (
+        os.path.splitext(args.input)[0] + ".html" if args.input != "-" else "plan.html"
+    )
+    html = HTML % {
+        "title": esc(title),
+        "css": CSS,
+        "js": JS,
+        "body": body,
+        "count": count,
+        "doc_id": json.dumps(os.path.abspath(out_path)),
+        "doc_title": json.dumps(title),
+    }
+    with io.open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(html)
+
+    print("wrote %s  (%d addressable points)" % (out_path, count))
+    print("open it, annotate, then click 'Copy feedback for agent' and paste the result back")
+    print("next: plan-render %s -o %s" % (args.input, out_path))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

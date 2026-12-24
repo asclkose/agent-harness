@@ -1,0 +1,8 @@
+# Personal memory: what one user accumulates while using the harness. One pattern per line, read like
+# .gitignore: a pattern without a slash matches at any depth (`*.secret`), everything under a matching
+# folder matches (`secrets/*`, `activity/**`), `#` starts a comment; `!` negation is not supported.
+# These files live only on that user's own branch (e.g. `alex`). `main` ships the harness without them,
+# and bin/branch-sync never copies them there. See README, "Your memory and your branch".
+activity/**
+**/ACTIVITY.md
+research/context-pack-judge-*.json

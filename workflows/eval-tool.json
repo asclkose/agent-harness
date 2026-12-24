@@ -1,0 +1,63 @@
+{
+  "name": "eval-tool",
+  "description": "Evaluate a new tool, skill, plugin, architecture, or workflow against a measured baseline. Adopt, adopt-with-caveat, or revert - and record the reason either way.",
+  "when": "'should I install X', 'try this plugin', 'is this architecture better', 'compare X to what we have'. Also run it on your OWN new workflows and skills before trusting them.",
+  "writes_code": false,
+  "phases": [
+    {
+      "id": "baseline",
+      "do": "Capture the before state so the after means something: `{bin}/agent-doctor --json`, `{bin}/tokens --days 7 --json`, the mechanical suite result, and `codeburn context` if the candidate touches resident cost. Save to a file - a remembered baseline is not a baseline.",
+      "gate": false
+    },
+    {
+      "id": "compare",
+      "do": "WRITE THE CAPABILITY COMPARISON AS A TABLE, BEFORE INSTALLING ANYTHING. Rows are capabilities, columns are the candidate versus whatever already covers this job (including anything in this repo). Mark each cell yes/no/partial with a fact, not an impression. This is CASES.md C4 criterion 6, and it exists because an in-repo tool was once preferred over a better third-party one with no numbers taken. If something already in the repo wins, it must win on this table - not on authorship.",
+      "gate": true
+    },
+    {
+      "id": "audit",
+      "do": "Read what you are about to run. Which lifecycle hooks does it register - especially Stop and PreToolUse, where two decision-emitters make control flow undefined? Does it fetch and execute code at runtime? What leaves the machine, and is any publish path public by default? What is the license, and is it actually open source? How old is the project, and how fast is it churning? A star count is not evidence of any of this. As of 2026-11-03: For a skill, read `{bin}/../docs/CHANGE-CHECKS.md` -> Skill invocation and trust: audit side effects and, when already available, run the explicitly named skill in a fresh read-only context with exact PR/diff/head and a bounded correctness smoke case; otherwise record the smoke as unrun until an authorized isolated trial. A smoke pass never replaces this workflow's existing controlled measurement or adoption verdict.",
+      "gate": true
+    },
+    {
+      "id": "install",
+      "do": "Install EXACTLY ONE thing. Never two in a single run - if two are installed together, neither result is attributable. Prefer a plain registry install over piping a script to a shell; when a script is the only option, download it, read it, then run it.",
+      "gate": false
+    },
+    {
+      "id": "conflicts",
+      "do": "Re-run `{bin}/agent-doctor`. If the verdict changed from the baseline, the thing you just installed caused it - no other explanation is available, which is the whole point of installing one at a time. Check hook collisions, resident-token delta, and duplicate-category warnings.",
+      "gate": true
+    },
+    {
+      "id": "measure",
+      "do": "A/B on at least 5 tasks drawn from real work, at least 3 runs each, with the correctness oracle defined BEFORE measuring speed - otherwise you are measuring how fast you can be wrong. Hold everything fixed except the candidate: same task text, same repo state (a fresh `{bin}/wt` slot per run), same model. Record median and range, not one number.",
+      "loop": {
+        "max_iterations": 3,
+        "until": "at least 3 runs per task per condition are recorded, with a correctness result for every run"
+      },
+      "gate": true
+    },
+    {
+      "id": "verdict",
+      "do": "Decide: ADOPT, ADOPT-WITH-CAVEAT (name the caveat and the mitigation), or REVERT. Show every condition including the ones that lost - a table with no red rows should not be trusted. Report absolute numbers alongside any percentage. Distinguish billed tokens from cost, and input savings from output savings; a tool that trims output while adding input on every turn can be net negative.",
+      "gate": true
+    },
+    {
+      "id": "settle",
+      "do": "If REVERT: uninstall, re-run agent-doctor to confirm the baseline is restored, and confirm the suite is green. If ADOPT: wire it into the skill or workflow that should now route to it, and update the docs that named the thing it replaces.",
+      "gate": false
+    },
+    {
+      "id": "log",
+      "do": "Record this work so a future agent can reconstruct it. `{bin}/activity log --kind change --scope <path> --summary \"...\" --why \"...\" --how \"...\" --verify \"<suite result>\" --ref <sha>` for every change, one entry per distinct change - not one entry for the whole session. The `why` is mandatory: a change entry without it cannot catch anyone up later, and the fidelity probe will flag it. If anything was learned, run the `retro` workflow rather than burying the lesson in a commit message. Finish with `{bin}/activity views`.",
+      "gate": true
+    },
+    {
+      "id": "record",
+      "do": "Append to BASELINE.md: the comparison table, the measured numbers, the verdict and its reason. Record REVERTS as fully as adoptions - a negative result nobody wrote down gets re-litigated in three months.",
+      "gate": false
+    }
+  ],
+  "on_exhausted": "Three measurement passes without a complete result set means the benchmark is not reproducible. Report what varied between runs, mark the result inconclusive, and default to REVERT - an unproven tool does not get adopted because measuring it was hard."
+}

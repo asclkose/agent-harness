@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""wf-route - pick the workflow for a prompt, so nobody has to type `wf start`.
+
+Called by claude/hooks/workflow-router.sh on every UserPromptSubmit. It reads the hook
+payload ({"prompt": "..."}) on stdin and prints routing instructions for the agent, or
+nothing when the prompt carries no strong signal. Silence is the common case: a router
+that talks on every prompt costs tokens and trains everyone to ignore it.
+
+  wf-route [--text "..."]          classify a prompt (stdin JSON or --text)
+  wf-route --json [--text "..."]   the classification as JSON (for tests)
+  wf-route --session-start         nudge about unfinished runs and review misses left unswept
+
+While this session has an open `wf` run, every prompt also gets one line naming it (phase, time
+against the estimate), so a run is not silently dropped mid-way (2026-11-04).
+
+Exit is always 0. Signals are deliberately conservative: a link or ticket key PLUS an
+intent word, or an unmistakable phrase. Anything weaker stays silent.
+"""
+from __future__ import print_function
+
+import datetime as dt
+import json
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+WF = os.path.join(HERE, "wf")
+# How the instructions name wf: an agent pastes it into a shell, so forward slashes (a native Windows
+# path is backslashed) and quoted when it holds a space ("Personal Site"), else bash splits it.
+WF_CMD = WF.replace("\\", "/")
+WF_CMD = '"%s"' % WF_CMD if " " in WF_CMD else WF_CMD
+CONFIG = os.environ.get("HARNESS_CONFIG", os.path.join(os.path.dirname(ROOT), "harness.config.json"))
+
+PR_URL = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)", re.I)
+PR_NUM = re.compile(r"(?:\bPR\s*#?\s*|\bpull request\s*#?\s*|(?<![\w/#])#)(\d{3,7})\b", re.I)
+LINEAR_URL = re.compile(r"linear\.app/[\w.-]+/issue/([A-Za-z]{2,6}-\d{1,6})", re.I)
+TICKET = re.compile(r"\b([A-Z]{2,6}-\d{1,6})\b")
+NOT_TICKETS = {"UTF", "ISO", "SHA", "RFC", "ERD", "ADR", "HTTP", "TLS", "CVE", "GPT", "PEP", "ASCII"}
+
+# Intent counts only in REQUEST form ("can you fix", "please review", "I want to fix", a
+# sentence that starts with the verb, after an optional "hey Claude," / "ok," / "now"), or as
+# the user's own plan or progress ("I'll fix", "I'm working on"). A verb that merely describes
+# something ("it should fix the flaky test", "fix: handle null" in a pasted log) is not.
+FILLER = r"(?:(?:hey|hi|ok(?:ay)?|now|also|so|then|and|alright|great|thanks)\b,?\s+|claude\b,?\s+)*"
+REQ_ASK = (r"\b(?:can|could|would|will) you\s+(?:please\s+)?|\bplease\s+|\bpls\s+|"
+           r"\b(?:i|we)(?:'d| would)? (?:want|like|need) (?:you )?to\s+|\blet'?s\s+|\bhelp me\s+|"
+           r"\bgo ahead and\s+|\btime to\s+|\bfor [A-Z]{2,6}-\d+,?\s+")
+REQ = (r"(?:^|[.!?;]\s+|\n|(?<=\S)[ \t]+[-–—][ \t]+|" + REQ_ASK + r")" + FILLER + r"(?:quick(?:ly)?\s+|just\s+)?")
+# for a look-into: no mid-line " - " lead ("Yesterday - investigate ENG-1 (done)" is a standup line)
+REQ_LOOK = (r"(?:^|(?<!\d)[.!?;]\s+|\n[ \t]*\n|^(?!\s*(?:todo|fixme|note|xxx|done|blocked|yesterday|today|status|update|fyi|description|summary|log)\b)[^\n:]{1,20}:[ \t]+|"
+            r"^\s*(?:hey|hi|ok|okay|so)\b[^\n]{0,15}?[ \t][-–—,][ \t]+|" + REQ_ASK + r")" + FILLER)
+FIX_VERBS = (r"(?:fix|implement|work on|pick (?:this |it )?up|take (?:this|it) on|build out|ship|"
+             r"address|resolve|tackle|(?:make|open|create|raise|put up) (?:a|the) pr|get (?:a|the) pr up|land|"
+             r"add|refactor|migrate|remove|rename|bump)")
+REF_NEXT = r"\s+(?:(?:on|the|ticket|issue|pr)\s+)?(?:[A-Za-z]{2,6}-\d|#\d|https?://|[\w.-]+/[\w.-]+#\d)"
+# A ref the user just pasted at the start of the prompt (or a line), then the request aimed at
+# it: "<linear url> fix this", "ENG-1: make a PR", "<url> Work on this". The verb must take the
+# ref as its object (this / it / a PR / the bug) or end the request, so a title ("ENG-1 Add
+# retry logic"), a status note ("ENG-1 fix landed") or a log line does not count.
+REF_LEAD = (r"(?:^|\n)[ \t]*(?:https?://\S+|[A-Za-z]{2,6}-\d{1,6}\b|#\d{2,7}\b|[\w.-]+/[\w.-]+#\d+)"
+            r"\s*[:,–—-]?\s+(?:(?:can|could|would) you\s+|please\s+|pls\s+)?")
+FIX_OBJECT = (r"(?=\s*(?:please|pls|now|asap)?\s*[.!]?\s*$|\s+(?:this|it|that)\b|\s+for\s+(?:this|it|me)\b|"
+              r"\s+(?:the|this|a)\s+(?:\w+\s+){0,3}?(?:pr|ticket|issue|bug|error|crash|test|failure|problem)s?\b)")
+FIX_AFTER_REF = re.compile(REF_LEAD + r"(?P<v>" + FIX_VERBS + r")\b" + FIX_OBJECT, re.I)
+FIX = re.compile(
+    REQ + FIX_VERBS + r"\b(?!\s*:|\s+(?:is|was|are|were)\b)"
+    r"|\b(?:i'm|i am|we're|we are)\s+(?:fixing|working on|implementing|picking up|tackling)(?=" + REF_NEXT + r")"
+    r"|\b(?:i'll|i will|we'll|we will|(?:i'm |i am |we're |we are )?(?:going to|gonna))\s+"
+    r"(?:fix|work on|implement|pick up|tackle)(?=" + REF_NEXT + r")"
+    r"|^\s*(?:fixing|working on|implementing|picking up|tackling)(?=" + REF_NEXT + r")", re.I | re.M)
+# "add ENG-1 to the plan", "remove X from the board": edits to documents, not code changes
+NOT_CODE_EDIT = re.compile(r"\b(?:add|remove|rename|bump)\b[^.?!]{0,60}\b(?:to|from|in|on)\s+(?:the |my |our |this )?"
+                           r"(?:project plan|plan|doc|document|list|board|sprint|notes|roadmap|calendar|agenda|ticket|"
+                           r"description|spreadsheet|update|tracker|todo(?: list)?|to-?do list|backlog|inbox|[\w-]+\.md)\b"
+                           r"|\b(?:add|remove|rename|delete|clean up|prune)\s+(?:the |my |a |an |this |that )?"
+                           r"(?:worktree|branch|todo|to-?do|note|reminder|task)s?\b", re.I)
+# Housekeeping about a ref ("add a TODO to review <PR>", "note in NOW.md that ENG-1 is blocked")
+# is neither a review nor a change.
+HOUSEKEEPING = re.compile(r"\b(?:add|put|create|make|write|leave|jot)\s+(?:down\s+)?(?:a |an )?(?:todo|to-?do(?: item)?|note|reminder)\b"
+                          r"|\b(?:to|in|into) (?:my |the )?(?:todo|now)(?:\.md| list)\b", re.I)
+REVIEW = re.compile(
+    REQ + r"(?:review|look over|go over|audit|sanity[- ]check|give (?:me )?feedback on|do a review of|"
+    r"take a (?:quick )?look at (?:the |this |my |that )?(?:pr|pull request|diff|change|code)\b|"
+    r"take a (?:quick )?look at https?://\S*/pull/|"
+    r"(?:take a (?:quick |closer )?look at|look at|look through|go through|check|find (?:the )?(?:bugs|errors|issues|problems) in)\s+"
+    r"(?:the |this |my |that )?(?:pr\s*#?\d{3,7}|pull request\s*#?\d{3,7}|#[1-9]\d{2,6}|https?://\S*/pull/\d+|[\w.-]+/[\w.-]+#\d+)(?![\w/])"
+    r"(?=\s*(?:[?.!,]|$|please\b|pls\b|and\b|for\s+(?:bugs|issues|problems|errors|correctness|me)\b)))"
+    r"(?:\b|(?<=/)|(?=[\s?.!,]|$))"
+    r"|\bptal\b|\bmind reviewing\b|\b(?:should|can|could) i (?:approve|merge|lgtm)\b|\bthoughts on (?:the |this |my )?(?:pr|diff|change)\b"
+    r"|\bis (?:this|it) (?:good|ok|safe|ready) to (?:merge|approve)\b"
+    r"|\bis\s+(?:https?://\S*/pull/\d+|[\w.-]+/[\w.-]+#\d+|#\d{3,7}|pr\s*#?\d{3,7}|the pr)\s+(?:good|ok|safe|ready)\b"
+    r"|\bcheck\s+(?:https?://\S*/pull/\d+|[\w.-]+/[\w.-]+#\d+|#\d{3,7}|pr\s*#?\d{3,7}|the pr|this pr)\s+for\b"
+    r"|\blook at\s+(?:https?://\S*/pull/\d+|[\w.-]+/[\w.-]+#\d+)(?=\s*(?:[?.!]|$|please\b|and\b))", re.I | re.M)
+# what follows a review verb when the thing to review is not code
+NOT_CODE_REVIEW = re.compile(r"^\W*(?:\w+\W+){0,4}?(?:design doc|doc|docs|design|plan|notes|ticket|spec|erd|adr|"
+                             r"reply|replies|comment|comments|message|write-?up|draft|description|acceptance criteria|"
+                             r"proposal|slides|deck|summary|update|announcement)\b", re.I)
+REVIEW_NEGATED = re.compile(r"\b(?:don't|do not|no need to|not|never|skip)\s+(?:\w+\s+){0,2}review|"
+                            r"\b(?:tell|ask|ping|remind|get|have)\s+\w+\s+to\s+review|"
+                            r"\b(?:summari[sz]e|explain|reply to|respond to|answer|draft a reply to)\b[^.?!]{0,40}\breview", re.I)
+HYPOTHETICAL = re.compile(r"\b(?:what if|suppose|imagine|hypothetically|for example)\b", re.I)
+URGENT = re.compile(r"\b(?:outage|incident|auth|security|production|prod|migration|data loss|sev[ -]?\d|customer)\b", re.I)
+# A prompt that opens as a question or a request to explain is not asking for a change.
+QUESTION_LEAD = re.compile(r"^\s*(?:what|why|how|when|where|who|which|summarize|explain|describe|"
+                           r"tell me|is|are|does|did|do|was|were|has|have)\b", re.I)
+PLAN = re.compile(
+    r"\b(?:start(?:ing)? (?:a|our|my) (?:new )?project\b(?!\s+locally)|start(?:ing)? a new project|"
+    r"(?:need|want|make|create|write|draft|build|put together|help me (?:with|make|write|build))\s+"
+    r"(?:a |the |our |my |some )?(?:project )?plan(?:ning)?\b(?!\s+for (?:today|tomorrow|the day|this week))|"
+    r"plan (?:out )?(?:this|the|a|my|our|a new) project|"
+    r"kick ?off (?:a|the|this|my|our) (?:new )?project|"
+    r"break (?:this|it|the project|the work) (?:down )?into (?:tickets|tasks|milestones|issues|stories))\b", re.I)
+QUICK = re.compile(r"\bquick(?:ly)?\s+(?:fix|change|tweak|patch|update|bump)\b|\bfix\b[^.?!]{0,40}\bquickly\b|"
+                   r"\b(?:tiny|typo|one[- ]liner|trivial)\b|\bjust (?=fix|change|bump|update|rename|tweak)", re.I)
+PREF = re.compile(r"(?:\bgoing forward\b|\bfrom now on\b|(?:^|[.!?]\s+)in the future,|\bin the future,|"
+                  r"\bnext time,|\bstop doing\b|\bI(?:'d| would)? prefer\b|\bI (?:want|would like) (?:less|fewer|more)\b|"
+                  r"(?:^|[.!?]\s+)(?:please\s+)?(?:always|never) (?:do|use|write|add|leave|put|make)\b|"
+                  r"\bwe (?:don't|do not|shouldn't|should not) (?:want|implement|do)\b)", re.I | re.M)
+COLOUR = re.compile(r"\b(?:colou?rs?|hex colou?r|rgb|dark mode|light mode|stylesheet)\b", re.I)
+# "look into this: <ticket>", "dig into ENG-1", "can you investigate <link>": a read-only look
+LOOK_VERB = (r"(?:look into|dig into|investigate|triage|debug|diagnose|get to the bottom of|"
+             r"(?:take a (?:quick |closer )?)?look at|figure out(?=\s+(?:why|what'?s (?:wrong|going on))))")
+LOOK_OBJECT = (r"(?:(?:this|it|that)\b(?!\s+out\b)|why\b|what'?s\b|<?https?://\S*linear\.app/|"
+               r"[A-Za-z]{2,6}-\d{1,6}\b(?!\s+(?:is|was|has been|got)\s+(?:merged|deployed|done|closed|shipped|live|released|out)\b)|"
+               r"the (?:\w+[ -]){0,3}?(?:bug|issue|error|failure|crash|problem|regression|ticket|incident)s?\b)")
+INVESTIGATE = re.compile(
+    REQ_LOOK + r"(?:quick(?:ly)?\s+)?" + LOOK_VERB + r"(?!\s*:)\s+" + LOOK_OBJECT
+    + r"|" + REQ_LOOK + r"check(?: on)?\s+(?:(?:this|it)\s*(?:[?.!,]|$)|why\b|what'?s (?:wrong|going on)|"
+    r"<?(?:https?://\S*linear\.app/\S+|[A-Za-z]{2,6}-\d{1,6})>?\s*(?:[?.!,]|please\b|$))"
+    # "can you take a look? <link>", "Thoughts? <link>"
+    + r"|" + REQ_LOOK + r"(?:take a (?:quick |closer )?look|(?:any )?thoughts)\b\s*[?.!:,]?\s+<?(?:https?://\S*linear\.app/\S+|[A-Za-z]{2,6}-\d+)"
+    # "<ticket link> look into this", "<link> dig in", "<link> what's going on here?", "<link> thoughts?"
+    + r"|^[ \t]*<?(?:https?://\S+?|[A-Za-z]{2,6}-\d{1,6}\b)>?\s*[:,–—-]?\s+(?:can you\s+|please\s+)?"
+    r"(?:(?:look into|dig into|investigate|debug|take a look(?: at)?|look at|check)\s+(?:this|it|that)\b|dig in\b|"
+    r"take a look\s*[?.!]?\s*$|see (?:this|here)\s*[?.!]?\s*$|what'?s (?:going on|wrong|up)(?: (?:here|with (?:this|it)))?\s*\??\s*$|"
+    r"(?:any )?thoughts\s*\??\s*$)", re.I)
+# "...look into <ticket> and fix it" in request form is a fix, not just a look
+LOOK_FIX_VERBS = (r"(?:fix|patch|implement|refactor|migrate|ship|resolve (?:it|this)|push (?:a|the) fix|"
+                  r"(?:make|open|create|raise|put up|send) (?:a|the) pr|get (?:a|the) (?:pr|fix) up|make the (?:change|fix))")
+_JOIN = r"(?:\s*,\s*(?:and\s+|then\s+)?|\s+(?:and|then)\s+(?:then\s+)?)"
+_SPAN = r"(?:https?://\S+|[^.?!\n]){0,120}?"   # a link counts as one unit (its dots end nothing)
+LOOK_THEN_FIX = re.compile(
+    REQ_LOOK + LOOK_VERB + r"\b" + _SPAN + _JOIN + LOOK_FIX_VERBS + r"\b"
+    + r"|^[ \t]*<?(?:https?://\S+|[A-Za-z]{2,6}-\d{1,6}\b)>?\s*[:,–—-]?\s+(?:can you\s+|please\s+)?" + LOOK_VERB
+    + r"\b" + _SPAN + _JOIN + LOOK_FIX_VERBS + r"\b", re.I)
+# "look into this?", "dig into it." - a pronoun that ends the ask points at the ticket nearby
+PRONOUN_END = re.compile(LOOK_VERB + r"\s+(?:this|it|that)(?:\s+one)?\s*(?:[?.!,:]|please\b|pls\b|$)", re.I)
+LOG_LEVELS = {"DEBUG", "INFO", "WARN", "WARNING", "ERROR", "TRACE", "FATAL", "CRITICAL"}
+# a request to rework pasted text ("Can you summarize this?") is not a request to investigate it
+PASTE_EDIT = re.compile(r"\b(?:summari[sz]e|tighten|shorten|reword|rewrite|proofread)\s+(?:this|it|that|the wording)\b|"
+                        r"\bmake (?:this|it) shorter\b|\bturn (?:this|it) into\b|\bdraft a reply\b", re.I)
+LATER = re.compile(r"\b(?:tomorrow|later|next week|after lunch|or can it wait|eventually|at some point)\b", re.I)
+# "how would you fix X?" asks for an opinion, not a fix
+OPINION = re.compile(r"^\s*(?:how|what|why|which|where|when)\b[^?]*\b(?:would|should|could) you\b", re.I)
+NOT_QUICK = re.compile(r"\bnot (?:a |so |that |very )?(?:quick|tiny|trivial)\b", re.I)
+PR_WORD = re.compile(r"\b(?:PRs?|pull requests?|merge|github)\b", re.I)
+# Text the harness injects on the user's behalf (a subagent's report, a task notification)
+# is not the user asking for work.
+INJECTED = re.compile(r"\[Subagent hand-back\]|<agent-message\b|<task-notification\b|"
+                      r"\[SYSTEM NOTIFICATION", re.I)
+
+
+# What is left of a short prompt once its refs are removed, when it asks for a review:
+# "review", "thoughts?", "find the bugs", "can you take a look", "go through this". The whole
+# remainder must be the request, so "merged, no issues" or "errors out in CI" is not one.
+SHORT_REVIEW = re.compile(
+    r"^\W*(?:(?:hey|hi|ok|so)\b,?\s+)?(?:(?:can|could|would) you\s+|please\s+|pls\s+)?"
+    r"(?:review(?:\s+(?:this|it))?|(?:any\s+)?thoughts|find (?:the |any )?(?:bugs|errors|issues|problems)(?:\s+in\s+(?:this|it))?|"
+    r"go through (?:this|it)|take a (?:quick |closer )?look(?:\s+at\s+(?:this|it|that))?|ptal|lgtm|feedback)"
+    r"\W*(?:please|pls|thanks)?\W*$", re.I)
+
+
+INFRA_WORDS = {"pod", "node", "host", "server", "instance", "vm", "cluster", "run", "job", "build", "branch",
+               "env", "box", "worker", "shard", "replica", "machine"}
+
+
+def config():
+    try:
+        with open(CONFIG) as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def classify(text):
+    t = text or ""
+    if INJECTED.search(t):
+        return {"route": None, "why": "injected text", "prs": [], "tickets": [], "intents": []}
+    # Quoted text is someone else's words (a pasted comment, a ticket title): not a request.
+    u = re.sub(r'"[^"\n]*"|“[^”\n]*”|`[^`\n]*`', " ", t)
+    u = re.sub(r"(?m)^[ \t]*>.*$", " ", u)   # a quoted (forwarded) line
+    # pasted blocks (Claude Code wraps pasted text) are someone else's words too
+    u = re.sub(r"<pasted_content\b[^>]*>.*?</pasted_content[^>]*>", " ", u, flags=re.S)
+    t_own = re.sub(r"<pasted_content\b[^>]*>.*?</pasted_content[^>]*>", " ", t, flags=re.S)
+    prs = ["%s/%s#%s" % m for m in PR_URL.findall(t)]
+    rest = PR_URL.sub(" ", t)
+    for m in re.finditer(r"\b([\w.-]+)/([\w.-]+)#(\d{2,7})\b", rest):
+        prs.append("%s/%s#%s" % m.groups())
+    rest = re.sub(r"\b[\w.-]+/[\w.-]+#\d{2,7}\b", " ", rest)
+    prs += ["#" + n for n in re.findall(r"\b(?:PR|pull request)\s*#?\s*(\d{3,7})\b", rest, re.I)]
+    prs += ["#" + n for n in re.findall(r"\breview\s+([1-9]\d{4,6})\b", u, re.I) if "#" + n not in prs]
+    m_review = REVIEW.search(u)
+    m_fix = FIX.search(u)
+    if not m_fix:
+        mr = FIX_AFTER_REF.search(u) or LOOK_THEN_FIX.search(u)
+        m_fix = mr
+    # Housekeeping vetoes a request only when it IS the request ("add a TODO to review <PR>",
+    # "add ENG-1 to my TODO list"), not when it is a second clause ("fix ENG-1 and add a TODO").
+    hk = HOUSEKEEPING.search(u)
+    if hk and m_fix and hk.start() < m_fix.end():
+        m_fix = None
+    if hk and m_review and hk.start() < m_review.end():
+        m_review = None
+    # A bare "#123456" is a PR when the prompt is about PRs, asks for a review, or asks for a
+    # fix to a long number; otherwise it is as likely a colour (#000000) or a channel-ish token.
+    colour = COLOUR.search(t)
+    bare_hash = ["#" + n for n in re.findall(r"(?<![\w/#&])#([1-9]\d{2,6})(?![\w])", rest)
+                 if "#" + n not in prs and not (colour and len(n) in (3, 6))]
+    if PR_WORD.search(t) or m_review or (m_fix and any(len(n) >= 6 for n in bare_hash)):
+        prs += bare_hash
+        bare_hash = []
+    tickets = [k.upper() for k in LINEAR_URL.findall(t)]
+    # Bare keys count only for the tracker's real team prefixes (workspace config; any case);
+    # without a config, uppercase key-shaped tokens except common non-tickets (UTF-8, ERD-12).
+    prefixes = set(p.upper() for p in (config().get("ticket_prefixes") or []))
+    lower_ok = set(p.upper() for p in (config().get("lowercase_ticket_prefixes") or [])) or None
+    scan = LINEAR_URL.sub(" ", t)
+    for mk in re.finditer(r"\b([A-Za-z]{2,6}-\d{1,6})\b", scan):
+        k, pre = mk.group(1), mk.group(1).split("-")[0]
+        if pre != pre.upper():
+            # lowercase: "eng-4821" yes; "pod web-7", "run-123", "ci-1234" are hosts and runs
+            before = re.findall(r"[A-Za-z]+", scan[:mk.start()][-24:])
+            if (lower_ok is not None and pre.upper() not in lower_ok) or len(k.split("-")[1]) < 3 \
+                    or (before and before[-1].lower() in INFRA_WORDS):
+                continue
+        if prefixes:
+            if pre.upper() not in prefixes:
+                continue
+        elif pre != pre.upper() or pre in NOT_TICKETS:
+            continue
+        if k.upper() not in tickets:
+            tickets.append(k.upper())
+    nce = NOT_CODE_EDIT.search(u, m_fix.start()) if m_fix else None
+    if nce and nce.start() < m_fix.end():
+        m_fix = None
+    if m_fix and QUESTION_LEAD.match(u) and m_fix.start() < 3:
+        m_fix = None  # "fixing" as the first word of a question is not a request
+    if m_fix and OPINION.match(u):
+        m_fix = None
+    if m_fix and QUESTION_LEAD.match(u) and not re.search(
+            r"\b(?:can|could|would|will) you|\bplease\b|\b(?:i|we)(?:'d| would)? (?:want|like|need) (?:you )?to\b|"
+            r"\bi'll\b|\bi will\b|\bi'm\b", u, re.I):
+        m_fix = None  # a question or summary request that quotes a fix is not asking for one
+    # A last sentence that is a plain question ("Is this approach right?") turns the prompt into one.
+    last = re.split(r"(?<=[.!?])\s+", u.strip())[-1] if u.strip() else ""
+    if m_fix and last.endswith("?") and QUESTION_LEAD.match(last) and not re.search(
+            r"\b(?:can|could|would|will) you\b|\bplease\b", last, re.I) and m_fix.start() < len(u) - len(last):
+        m_fix = None
+    if (prs or bare_hash) and not m_review and not m_fix and not QUESTION_LEAD.match(u):
+        # "<url> review please", "<url> thoughts?", "#4242 find the bugs": a short prompt that is
+        # a ref and a review request
+        # the whole prompt, or its first sentence when the ref is in it ("<url> take a look? ...")
+        refs = r"https?://\S+|[\w.-]+/[\w.-]+#\d+|#\d+|\bPR\b|\bpull request\b"
+        first = re.split(r"(?<=[?.!])\s+", u.strip())[0]
+        cands = [u] + ([first] if re.search(refs, first, re.I) else [])
+        if any(SHORT_REVIEW.match(re.sub(refs, " ", c, flags=re.I).strip()) for c in cands) \
+                and not (HOUSEKEEPING.search(u) and HOUSEKEEPING.search(u).start() < len(first)):
+            m_review = re.search(r"\S", u)
+            prs += bare_hash
+    if m_review and (REVIEW_NEGATED.search(u) or NOT_CODE_REVIEW.search(u[m_review.end():])):
+        m_review = None  # "don't review yet", "tell Sam to review", "review the design doc"
+    m_plan = PLAN.search(u)
+    if m_plan and HYPOTHETICAL.search(u[:m_plan.start()]):
+        m_plan = None  # "what if I say I want to start a project?"
+    if m_plan and QUESTION_LEAD.match(u) and not re.search(r"\b(?:i|we)(?:'d| would)? (?:want|like|need)\b|\bhelp me\b", u, re.I):
+        m_plan = None  # "where is the project plan?", "how do I start a new project?"
+    m_quick = QUICK.search(u) if not (NOT_QUICK.search(u) or URGENT.search(u)) else None
+    m_inv = INVESTIGATE.search(u) if tickets and not (m_fix or m_review) else None
+    if m_inv and HOUSEKEEPING.search(u) and HOUSEKEEPING.search(u).start() < m_inv.end():
+        m_inv = None
+    if m_inv:
+        stops = [m.end() for m in re.finditer(r"[.?!](?=\s|$)|\n", u)]   # not the dots in a URL
+        a = max([x for x in stops if x <= m_inv.start()] or [0])
+        b = min([x for x in stops if x > m_inv.end()] or [len(u)])
+        sent = u[a:b]
+        w0 = m_inv.group(0).strip().split()[0]
+        if w0 in LOG_LEVELS:
+            m_inv = None   # "DEBUG APP-1 request started" is a log line
+        elif not PRONOUN_END.search(u, m_inv.start()) and not (
+                LINEAR_URL.search(sent) or any(k.lower() in sent.lower() for k in tickets)):
+            m_inv = None   # "look into why my tests are slow? Unrelated: ENG-1 shipped."
+    either_or = (re.search(r"\bor\b[^?]*\?\s*$", u) and re.match(r"\s*(?:would|should|do|does|shall)\b", u, re.I)) \
+        or re.search(r"\b[A-Za-z]{2,6}-\d+\s+or\s+[A-Za-z]{2,6}-\d+", u)
+    if m_inv and either_or:
+        m_inv = None       # "Would you investigate ENG-1 first or ENG-2?"
+    asks = re.search(r"\b(?:can|could|would|will) you\b|\bplease\b", u, re.I)
+    if m_inv and (OPINION.match(u) or PASTE_EDIT.search(u) or (LATER.search(u) and not asks)
+                  or (QUESTION_LEAD.match(u) and not asks)):
+        m_inv = None   # "How would you debug ENG-1?", "Can you summarize this?", "I need to look into it tomorrow"
+    # a ticket link dropped on its own ("<link>", "<link> this") asks for a look first
+    bare_ticket = bool(tickets) and bool(LINEAR_URL.search(t_own) or re.search(r"\b[A-Z]{2,6}-\d+\b", t_own)) \
+        and not re.search(r'["“`]|^[ \t]*>', t_own, re.M) \
+        and not (m_fix or m_review or prs) and not re.sub(
+        LINEAR_URL.pattern + r"\S*|\b[A-Za-z]{2,6}-\d{1,6}\b|\b(?:this|here|ticket|issue)\b|https?://|\W", "", u, flags=re.I)
+    intents = [name for name, hit in (("review", m_review), ("fix", m_fix), ("investigate", m_inv or bare_ticket),
+                                      ("plan", m_plan), ("quick", m_quick),
+                                      ("preference", PREF.search(u))) if hit]
+    route, why = None, ""
+    if prs and m_review and (not m_fix or m_review.start() < m_fix.start()):
+        route, why = "pr-review", "PR + review request"
+    elif prs and m_fix:
+        route, why = "implement", "PR + fix request (your own PR: address its review)"
+    elif tickets and m_fix:
+        route, why = ("implement-fast" if "quick" in intents else "implement"), "ticket + fix request"
+    elif tickets and m_review:
+        route, why = "pr-review", "ticket + review request (review the PR linked from the ticket)"
+    elif tickets and m_inv:
+        route, why = "investigate", "ticket + look-into request"
+    elif bare_ticket:
+        route, why = "investigate", "a ticket on its own (look first; ask whether to fix)"
+    elif "plan" in intents:
+        route, why = "project-plan", "project-planning phrase"
+    elif m_fix and re.search(r"\b(?:make|open|put up) (?:a|the) pr\b", u, re.I):
+        route, why = "implement", "asked for a PR"
+    elif m_fix and "quick" in intents:
+        route, why = "implement-fast", "quick change requested"
+    return {"route": route, "why": why, "prs": prs, "tickets": tickets, "intents": intents}
+
+
+def render(c):
+    lines = []
+    wf = WF_CMD
+    if c["route"]:
+        refs = ", ".join(c["prs"] + c["tickets"]) or "none"
+        lines.append("[workflow-router] %s (%s). Route: `%s`. Refs: %s." % (
+            "Detected " + "+".join(c["intents"]), c["why"], c["route"], refs))
+        if c.get("active"):
+            lines.append("This session already has an active run (%s): finish it, `%s park` it, or `%s abort` "
+                         "it before starting another." % (c["active"], WF_CMD, WF_CMD))
+        lines.append("Before any other work:")
+        if c["route"] == "pr-review":
+            lines.append("1. Read the PR (`gh pr view <N> --json ...`, `gh pr diff <N> --name-only`) and its "
+                         "ticket. If the PR is the user's own, switch to `implement` (its `pr` phase).")
+        elif c["route"] in ("implement", "implement-fast"):
+            lines.append("1. Read the ticket (Linear `get_issue`) or the PR and state the intent in one "
+                         "sentence. The code lives in a repo from `%s config` → `repos`; the workflow's isolate "
+                         "step makes a worktree there the repo's own way, never edit that repo's checkout or "
+                         "this workspace." % WF_CMD)
+        elif c["route"] == "investigate":
+            lines.append("1. Read the ticket (Linear `get_issue`) and state the question in one sentence. "
+                         "Read-only: no code changes; if the answer is that code must change, offer `implement`.")
+        else:
+            lines.append("1. Frame the goal, the decider and the deadline; ask once if unclear.")
+        if c["route"] == "investigate":
+            lines.append("2. Pick the tier: T1 for a lookup, T2 for a live repro or a prod bug, T3 for an incident.")
+        elif c["route"] == "pr-review":
+            lines.append("2. Size it: `%s tier --files <paths> --added N --deleted N [--signals T3:...]` "
+                         "(raise freely; going lower needs a stated reason; T3 stays in `pr-review`, which adds "
+                         "security and seams checks)." % wf)
+        elif c["route"] != "project-plan":
+            nxt = {"implement": "T3 → `gated`", "implement-fast": "T2 or above → `implement`"}
+            lines.append("2. Take a first tier from the ticket (raise freely; going lower needs a stated reason; "
+                         "%s). Once the files are known, re-check with `%s tier --files <paths> --added N "
+                         "--deleted N` and restart at the higher tier if it says so." % (nxt.get(c["route"], ""), wf))
+        lines.append("%d. Judge how long it will take from the task and `%s past %s --tier T --like \"<task words>\"` "
+                     "(past runs and their actual times; wf computes no estimate), tell the user the tier and "
+                     "your range BEFORE starting, then `%s start %s --tier T --task \"...\" --estimate \"<low>-<high>\" "
+                     "--basis \"<why>\"` BEFORE the research or edits (a run started after the work is just "
+                     "paperwork), and follow `%s next`."
+                     % (2 if c["route"] == "project-plan" else 3, wf, c["route"], wf, c["route"], wf))
+        if c["route"] == "pr-review":
+            lines.append("The review goes to `%s config` → `reviews_dir` (and its index), not only the chat." % wf)
+        else:
+            lines.append("Updates go to the project's home (`%s config` → `projects_dir`/<project>/: log and "
+                         "README status), not only the chat." % wf)
+        if c["route"] == "pr-review":
+            rule = ("Never post, comment, approve or request changes on the PR, even if asked to: draft the "
+                    "comments for the user to post under their own name. Never create tickets.")
+        else:
+            rule = "Never push, post on a PR, or create tickets without the user's approval."
+        lines.append("Read `%s config` → knowledge + misses first. Gates need --evidence. %s" % (wf, rule))
+    if "preference" in c["intents"]:
+        lines.append("[workflow-router] This may state a durable preference or rule. If it is not a "
+                     "one-off, record it after answering: work-specific → the knowledge base (`%s "
+                     "config` → knowledge); general → `activity pref` / `activity learn`." % wf)
+    return "\n".join(lines)
+
+
+def active_run(sid):
+    """This session's active `wf` run, as "workflow at phase", or None."""
+    st = own_run(sid)
+    return "%s at %s" % (st.get("workflow"), st.get("phase")) if st and st.get("status") != "escalated" else None
+
+
+def _line(v, n=200):
+    """One printable line: a task name or a hand-edited state field must not inject lines (or terminal
+    escapes) into the context this prints into."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", v if isinstance(v, str) else str(v)).strip()[:n]
+
+
+def _mins(v):
+    if v >= 2880:
+        return "%.1f days" % (v / 1440.0)
+    v = int(round(v))
+    return "%d m" % v if v < 60 else "%d h %d m" % (v // 60, v % 60)
+
+
+def run_reminder(st):
+    """One line about this session's open run, for every prompt while it is open: the run lives in a
+    state file the agent only sees when it calls `wf`, so without this a run is easily dropped mid-way
+    (2026-11-04: 7 runs had been left open for up to 9 days, unnoticed)."""
+    ids = st.get("phases") if isinstance(st.get("phases"), list) else []
+    idx = st.get("phase_index") if isinstance(st.get("phase_index"), int) else -1
+    name = "%s%s at %s%s" % (_line(st.get("workflow"), 40), (" " + _line(st["tier"], 8)) if isinstance(st.get("tier"), str) else "",
+                             ("%d/%d " % (idx + 1, len(ids))) if 0 <= idx < len(ids) else "", _line(st.get("phase"), 40))
+    if st.get("status") == "exhausted":
+        return ("[wf] This session's run (%s) is out of loop budget: stop and escalate to the user "
+                "(`%s status` shows the guidance)." % (name, WF_CMD))
+    if st.get("status") == "escalated":
+        return ("[wf] This session's run (%s) was escalated and waits on the user; `%s abort --note \"why\"` "
+                "once it is resolved." % (name, WF_CMD))
+    if st.get("parked_at"):
+        return "[wf] This session's run (%s) is parked: `%s resume` when you return to it." % (name, WF_CMD)
+    elapsed, est, over = None, "", ""
+    try:
+        t0 = dt.datetime.strptime(st["started_at"], "%Y-%m-%dT%H:%M:%SZ")
+        pm = st.get("parked_min")
+        pm = float(pm) if isinstance(pm, (int, float)) and not isinstance(pm, bool) and 0 <= pm < 1e7 else 0.0
+        elapsed = (dt.datetime.utcnow() - t0).total_seconds() / 60.0 - pm
+    except Exception:
+        pass
+    e = st.get("estimate") if isinstance(st.get("estimate"), dict) else {}
+    if not e and isinstance(st.get("predicted"), dict):  # a run started before 2026-11-04: wf's range
+        e = st["predicted"]
+    lo, hi = e.get("lo"), e.get("hi")
+    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and x == x and abs(x) < 1e7
+    if num(lo) and num(hi) and 0 <= lo <= hi:
+        est = " of %s" % (("%d-%d m" % (lo, hi)) if hi < 60 else "%s to %s" % (_mins(lo), _mins(hi)))
+        if elapsed is not None and elapsed > 2 * hi:
+            over = " PAST 2x THE ESTIMATE: stop and ask the user before going on."
+        elif elapsed is not None and elapsed > hi:
+            over = " Past the estimate's high end: tell the user; at 2x, stop and ask."
+    return ("[wf] Open run: %s%s.%s Next: `wf next`; finished or dropped: pass the rest or `wf abort --note "
+            "\"why\"`; pause: `wf park` (wf = %s)."
+            % (name, (", %s elapsed%s" % (_mins(max(elapsed, 0)), est)) if elapsed is not None else "",
+               over, WF_CMD))
+
+
+def open_runs_nudge():
+    """Unfinished runs anywhere in this workspace, for the session-start pack: a session that ended
+    mid-run leaves its run in a state slot no new session looks at."""
+    import subprocess
+    env = dict(os.environ)
+    if not (env.get("CLAUDE_CODE_SESSION_ID") or env.get("PI_SESSION_ID")):
+        # no session id here (Pi hides it from extension children): without one, wf would take the
+        # workspace's shell slot for this session and label a human shell's run "(this session)"
+        env["PI_SESSION_ID"] = "wf-route-session-start"
+    try:
+        out = subprocess.run([WF, "runs", "--json"], capture_output=True, text=True, timeout=8, env=env).stdout
+        runs = json.loads(out).get("runs") or []
+    except Exception:
+        return ""
+    if not runs:
+        return ""
+    shown = runs[:3]
+    lines = ["[open runs] %d unfinished `wf` run(s) in this workspace, most recently active first. "
+             "Mention them to the user once, before starting new work:" % len(runs)]
+    for r in shown:
+        step = ("%s/%s " % (r.get("step"), r.get("steps"))) if r.get("steps") else ""
+        idle = r.get("idle_min")
+        lines.append("  - %s%s at %s%s (%s), idle %s, session %s%s%s" % (
+            _line(r.get("workflow"), 40), (" " + _line(r["tier"], 8)) if r.get("tier") else "", _line(step, 20) + (" " if step else ""),
+            _line(r.get("phase"), 40), "parked" if r.get("parked") else _line(r.get("status"), 20),
+            _mins(idle) if isinstance(idle, (int, float)) and 0 <= idle < 1e9 else "?", _line(r.get("session"), 80),
+            " (this session)" if r.get("this") else "",
+            (": " + _line(r.get("task"), 80)) if r.get("task") else ""))
+    if len(runs) > len(shown):
+        lines.append("  - and %d more (`%s runs`)" % (len(runs) - len(shown), WF_CMD))
+    lines.append("To pick one up: `%s adopt <session>`, then `%s next` to finish it (an escalated run: abort once resolved) or `%s abort --note \"why\"` "
+                 "to close it. Do not adopt or abort without the user's say-so: another live session may own it."
+                 % (WF_CMD, WF_CMD, WF_CMD))
+    return "\n".join(lines)
+
+
+def own_run(sid):
+    """This session's open run's state (active, out of loop budget, or escalated), or None."""
+    raw = sid or ""
+    sid = re.sub(r"[^A-Za-z0-9._-]", "", raw).strip(".")
+    if raw and not sid:  # same mapping as bin/wf's _home_dir, so both find the same run
+        import hashlib
+        sid = "h" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
+    if not sid:
+        return None
+    try:
+        st = json.load(open(os.path.join(os.path.dirname(os.path.abspath(CONFIG)), ".wf", "sessions", sid, "state.json")))
+    except Exception:
+        return None
+    return st if isinstance(st, dict) and st.get("status") in ("active", "exhausted", "escalated") else None
+
+
+def session_start():
+    cfg = config()
+    path = cfg.get("misses")
+    if not path:
+        return ""
+    if not os.path.isabs(path):
+        path = os.path.join(os.path.dirname(os.path.abspath(CONFIG)), path)
+    try:
+        rows = open(path).read().splitlines()
+    except Exception:
+        return ""
+    today = dt.date.today()
+    stale = []
+    for r in rows:
+        cells = [x.strip() for x in r.strip().strip("|").split("|")]
+        if len(cells) >= 7 and cells[-1].lower() == "new":
+            try:
+                d = dt.datetime.strptime(cells[1], "%Y-%m-%d").date()
+            except Exception:
+                continue
+            if (today - d).days > 7:
+                stale.append(d)
+    if not stale:
+        return ""
+    return ("[review misses] %d unswept for over 7 days (oldest %s) in %s. Fold them into the "
+            "knowledge base and learnings (weekly-review step 3) when convenient."
+            % (len(stale), min(stale).isoformat(), path))
+
+
+def main(argv):
+    try:
+        if "--session-start" in argv:
+            out = "\n".join(x for x in (open_runs_nudge(), session_start()) if x)
+            if out:
+                print(out)
+            return 0
+        text, sid = None, os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("PI_SESSION_ID", "")
+        if "--text" in argv:
+            i = argv.index("--text")
+            text = argv[i + 1] if i + 1 < len(argv) else ""
+        else:
+            raw = sys.stdin.read()
+            try:
+                pl = json.loads(raw) if raw.strip() else {}
+                text, sid = (pl or {}).get("prompt", ""), (pl or {}).get("session_id") or sid
+            except Exception:
+                text = raw
+        c = classify(text)
+        st = own_run(sid)
+        # an escalated run gets the reminder below, but does not hold up routing a new request
+        run = "%s at %s" % (st.get("workflow"), st.get("phase")) if st and st.get("status") != "escalated" else None
+        if run and c["route"]:
+            if c["why"].startswith("a ticket on its own"):
+                c["route"] = None   # most likely an answer to a question asked inside the run
+            else:
+                c["active"] = run
+        if st and not c.get("active"):
+            try:
+                c["reminder"] = run_reminder(st)
+            except Exception as e:  # a hand-edited state must not cost the routing output
+                sys.stderr.write("wf-route: reminder skipped: %s\n" % e)
+        if "--json" in argv:
+            print(json.dumps(c))
+            return 0
+        out = "\n".join(x for x in (render(c), c.get("reminder")) if x)
+        if out:
+            print(out)
+    except Exception as e:  # a broken router must never block a prompt
+        sys.stderr.write("wf-route: non-fatal: %s\n" % e)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

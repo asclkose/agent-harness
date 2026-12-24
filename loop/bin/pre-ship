@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# ship-time gate (mirror of the NAS package's `pre-ship`): no ship unless the run's
+# artifacts are slop-clean AND all gates are green AND a human has approved.
+# Wire this as your the review system repo-local pre-ship hook, or call it before you ship.
+# A non-zero exit aborts the ship step.
+set -u
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+export HARNESS_HOME="${HARNESS_HOME:-$HERE}"
+HARNESS="python3 $HERE/bin/harness"
+
+RID="$($HARNESS active 2>/dev/null || true)"
+if [ -z "${RID:-}" ] || [ "$RID" = "(none)" ]; then
+  echo "[pre-ship] no active harness run — skipping harness gate (treat as a non-harness change)."
+  exit 0
+fi
+RUNDIR="${HARNESS_RUNS:-$HARNESS_HOME/runs}/$RID"
+
+echo "[pre-ship] (1/3) slop lint on run artifacts..."
+if ! python3 "$HERE/lib/lint_slop.py" "$RUNDIR/result.md" "$RUNDIR/review.md" "$RUNDIR/plan.md"; then
+  echo "[pre-ship] ABORT: slop findings above — clean them (or run lint_slop.py --fix) before shipping."
+  exit 1
+fi
+
+echo "[pre-ship] (2/3) gate verdicts..."
+if ! $HARNESS gates --id "$RID"; then
+  echo "[pre-ship] ABORT: not all gates are green — nothing ships."
+  exit 1
+fi
+
+echo "[pre-ship] (3/3) human approval..."
+PHASE="$($HARNESS state --id "$RID" --json | python3 -c 'import sys,json;print(json.load(sys.stdin).get("phase"))' 2>/dev/null || echo '?')"
+if [ "$PHASE" != "ship" ]; then
+  echo "[pre-ship] ABORT: run not human-approved (phase=$PHASE, expected 'ship'). A human must run: harness approve"
+  exit 1
+fi
+
+echo "[pre-ship] OK: artifacts clean, gates green, human-approved. Ship may proceed."
+exit 0

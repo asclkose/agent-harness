@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""whiteboard - call the workspace's review-whiteboard MCP server without installing it.
+
+The server is a stdio MCP server named in the workspace config (`wf config` -> `whiteboard`:
+url, fetch, server_file, path, sign_in). It is downloaded into this harness's .cache/ on first
+use and spoken to one tool call per invocation; board and activity state live on the server.
+
+  whiteboard status                        who is signed in, and whether the site is reachable
+  whiteboard tools                         list the server's tools
+  whiteboard call <tool> [JSON|@file|-]    call one tool with JSON arguments; prints its text result
+  whiteboard pipe                          one session for many calls: JSON lines {"tool", "args"} on
+                                           stdin -> {"ok", "text"} lines on stdout. Use it to write a
+                                           board: the server ends an activity when its process exits,
+                                           so begin/edit/end must share one session.
+  whiteboard fetch                         re-download the server (it is fetched on first use)
+
+Quiz options are shuffled on every session_edit (answer index remapped): write the right answer anywhere.
+
+Start with `whiteboard call session_get_instructions` and follow it.
+
+Exit: 0 ok · 1 tool or usage error · 2 unavailable (no config, node, fetch or sign-in)
+"""
+import json
+import os
+import random
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CACHE = os.path.join(os.path.dirname(HERE), ".cache", "whiteboard")
+SERVER = os.path.join(CACHE, "server.mjs")
+
+
+def die(msg, code=1):
+    sys.stderr.write("whiteboard: %s\n" % msg)
+    sys.exit(code)
+
+
+def config():
+    r = subprocess.run([os.path.join(HERE, "wf"), "config", "--json"], capture_output=True, text=True)
+    try:
+        cfg = json.loads(r.stdout) if r.returncode == 0 else {}
+    except json.JSONDecodeError:
+        cfg = {}
+    wb = cfg.get("whiteboard")  # with no workspace config, wf prints {"config": null, ...}
+    if not isinstance(wb, dict) or not wb.get("fetch") or not wb.get("server_file"):
+        die("no whiteboard in the workspace config (`wf config` -> whiteboard: fetch, server_file)", 2)
+    return wb
+
+
+def fetch():
+    # The download is untrusted data: unpack it in its own empty dir and keep only the server file.
+    wb = config()
+    os.makedirs(CACHE, exist_ok=True)
+    env = dict(os.environ)
+    if wb.get("path"):
+        env["PATH"] = os.path.expanduser(wb["path"]) + os.pathsep + env.get("PATH", "")
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = os.path.join(tmp, "site")
+        cmd = [a.replace("{dir}", dest) for a in shlex.split(wb["fetch"])]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            die("fetch failed: %s" % e, 2)
+        src = os.path.join(dest, wb["server_file"])
+        if r.returncode != 0 or not os.path.isfile(src):
+            hint = (" (sign in: %s)" % wb["sign_in"]) if wb.get("sign_in") else ""
+            die("fetch failed%s: %s" % (hint, (r.stderr or r.stdout).strip()[:400]), 2)
+        with open(src, encoding="utf-8", errors="replace") as f:
+            head = f.read(64)
+        # Static hosts often answer a missing file with HTML: make sure it is the Node script.
+        if not head.startswith("#!/usr/bin/env node"):
+            die("downloaded server is not a Node script (got %r)" % head[:30], 2)
+        shutil.copyfile(src, SERVER)
+    return SERVER
+
+
+def server():
+    config()  # a workspace without a whiteboard must not reach a server cached by another one
+    if not shutil.which("node"):
+        die("node (20+) not found on PATH", 2)
+    return SERVER if os.path.isfile(SERVER) else fetch()
+
+
+def rpc_session(calls):
+    """Run one MCP session over stdio; return the responses to `calls` [(method, params)] in order."""
+    p = subprocess.Popen(["node", server()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=sys.stderr, text=True, cwd=CACHE)
+
+    def send(obj):
+        p.stdin.write(json.dumps(obj) + "\n")
+        p.stdin.flush()
+
+    def recv(want):
+        for line in p.stdout:
+            if line.strip():
+                msg = json.loads(line)
+                if msg.get("id") == want:
+                    return msg
+        die("server exited before answering", 2)
+
+    try:
+        send({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+              "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                         "clientInfo": {"name": "agent-harness-whiteboard", "version": "1"}}})
+        recv(0)
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        out = []
+        for i, (method, params) in enumerate(calls, 1):
+            send({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+            out.append(recv(i))
+        return out
+    finally:
+        p.kill()
+
+
+def shuffle_quizzes(tool, args):
+    """Shuffle each quiz question's options and remap `answer`. The board shows options in the
+    order written, and authors (agents especially) tend to put the right answer in one fixed slot."""
+    edit = args.get("edit") if tool == "session_edit" and isinstance(args, dict) else None
+    content = edit.get("content") if isinstance(edit, dict) else None
+    if not isinstance(content, dict) or content.get("type") != "quiz":
+        return args
+    rng = random.SystemRandom()
+    for q in content.get("questions") or []:
+        opts, ans = q.get("options"), q.get("answer")
+        if not isinstance(opts, list) or not isinstance(ans, int) or not 0 <= ans < len(opts):
+            continue  # malformed: let the server report it
+        order = list(range(len(opts)))
+        rng.shuffle(order)
+        q["options"] = [opts[i] for i in order]
+        q["answer"] = order.index(ans)
+    return args
+
+
+def read_args(arg):
+    if arg is None:
+        return {}
+    if arg == "-":
+        text = sys.stdin.read()
+    elif arg.startswith("@"):
+        with open(arg[1:], encoding="utf-8") as f:
+            text = f.read()
+    else:
+        text = arg
+    try:
+        val = json.loads(text)
+    except json.JSONDecodeError as e:
+        die("arguments are not valid JSON: %s" % e)
+    if not isinstance(val, dict):
+        die("arguments must be a JSON object")
+    return val
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    if cmd == "fetch":
+        print(fetch())
+        return 0
+    if cmd == "status":
+        return subprocess.run(["node", server(), "status"], cwd=CACHE).returncode
+    if cmd == "tools":
+        (resp,) = rpc_session([("tools/list", {})])
+        for t in resp["result"]["tools"]:
+            print("%-26s %s" % (t["name"], t.get("description", "").split("\n")[0][:100]))
+        return 0
+    if cmd == "call":
+        if len(argv) < 2:
+            die("usage: whiteboard call <tool> [JSON|@file|-]")
+        args = read_args(argv[2] if len(argv) > 2 else None)
+        args = shuffle_quizzes(argv[1], args)
+        (resp,) = rpc_session([("tools/call", {"name": argv[1], "arguments": args})])
+        if "error" in resp:
+            die(json.dumps(resp["error"]))
+        result = resp["result"]
+        text = "\n".join(c.get("text", json.dumps(c)) for c in result.get("content", []))
+        if result.get("isError"):
+            die(text)
+        print(text)
+        return 0
+    if cmd == "pipe":
+        return pipe()
+    die("unknown command %r (try --help)" % cmd)
+
+
+def pipe():
+    """One server session for many calls: the server ends an activity when its process exits."""
+    p = subprocess.Popen(["node", server()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=sys.stderr, text=True, cwd=CACHE)
+    n = [0]
+
+    def rpc(method, params):
+        n[0] += 1
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n[0], "method": method, "params": params}) + "\n")
+        p.stdin.flush()
+        for line in p.stdout:
+            if line.strip():
+                msg = json.loads(line)
+                if msg.get("id") == n[0]:
+                    return msg
+        die("server exited before answering", 2)
+
+    try:
+        rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                           "clientInfo": {"name": "agent-harness-whiteboard", "version": "1"}})
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        p.stdin.flush()
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            try:
+                req = json.loads(line)
+                args = shuffle_quizzes(req["tool"], req.get("args") or {})
+                resp = rpc("tools/call", {"name": req["tool"], "arguments": args})
+            except (json.JSONDecodeError, KeyError, TypeError) as e:
+                print(json.dumps({"ok": False, "text": "bad request line: %s" % e}), flush=True)
+                continue
+            result = resp.get("result") or {}
+            text = (json.dumps(resp["error"]) if "error" in resp else
+                    "\n".join(c.get("text", json.dumps(c)) for c in result.get("content", [])))
+            ok = "error" not in resp and not result.get("isError")
+            print(json.dumps({"ok": ok, "text": text}), flush=True)
+        return 0
+    finally:
+        p.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

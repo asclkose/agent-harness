@@ -1,0 +1,88 @@
+{
+  "_comment": "Copy to ../harness.config.json (next to agent-harness/, NOT inside it) and fill in what you use; delete the rest. It wires the generic harness to YOUR workspace: where your notes live, which repos you change, how tickets look. It stays out of the repo because it names your own projects. Paths are relative to the workspace (the folder that contains agent-harness/). Keys starting with _ are comments. Check it with `agent-harness/bin/wf config`. Every key is optional: without one, the harness falls back to generic behaviour.",
+
+  "_comment_activity_root": "Your work-memory folder, e.g. \"work\". bin/context-pack then loads <root>/AGENTS.md, <root>/Work/AGENTS.md, NOW.md, TODO.md, the project READMEs in Work/1-projects/ and <root>/activity/ into every session, and says loudly when one is missing. Empty (as shipped) or absent: the pack carries the harness only, with no alarms. The other paths below are examples under such a folder.",
+  "activity_root": "",
+
+  "_comment_repos": "Code repos you change. Workflows never edit a checkout: their isolate step makes a worktree with `worktree` (or bin/wt) and removes it with `prune`. {branch} and {path} are filled in. `hooks`: the repo's own Claude Code hooks to run for edits made from this workspace.",
+  "repos": {
+    "myapp": {
+      "path": "~/code/myapp",
+      "worktree": "git worktree add ../myapp-{branch} -b {branch}",
+      "worktree_path": "~/code/myapp-{branch}",
+      "prune": "git worktree remove {path}",
+      "branch_names": "lowercase, dashes, prefixed with your handle",
+      "hooks": [{"event": "PostToolUse", "matcher": "Edit|Write", "script": ".claude/hooks/lint.sh", "timeout": 120}]
+    }
+  },
+
+  "_comment_ticket_prefixes": "Ticket keys the workflow router treats as tickets (APP-123 -> 'fix APP-123' routes to implement). Without it, any UPPER-123 token counts. lowercase_ticket_prefixes: prefixes also written in lowercase in branch names.",
+  "ticket_prefixes": ["APP", "OPS"],
+  "lowercase_ticket_prefixes": ["APP"],
+
+  "_comment_tier_path_signals": "Paths that raise `wf tier`'s suggestion: a change touching a T3 glob is high-assurance (auth, billing, migrations), T2 standard.",
+  "tier_path_signals": {"T3": ["src/auth/**", "migrations/**"], "T2": ["src/api/**"]},
+
+  "_comment_private_terms": "Regexes (case-insensitive) that must never appear in the generic harness: your employer, product and project names. tests/run_tests.sh fails if one shows up there, so work details cannot leak into main.",
+  "private_terms": ["acme", "project-falcon"],
+  "_comment_publish_terms": "Regexes (case-insensitive) checked only on what goes to a PUBLIC main (bin/branch-sync at copy time, bin/publish-check at push time), not on your private memory: colleagues' names, internal document ids, private ticket keys such as \\bAPP-\\d. Leave empty if main is not published.",
+  "publish_terms": [],
+
+  "_comment_notes": "Where workflows read and write your notes. projects_dir: project homes; tasks: your task list; build_map: how to build, test and run your repos (implement's end-to-end check); team_rules / pr_checklist / design_process / incident_process: your team's written norms, walked by implement and pr-review.",
+  "projects_dir": "work/Work/1-projects",
+  "tasks": "work/Work/TODO.md",
+  "build_map": "work/harness/build-map.md",
+  "team_rules": ["work/Work/team-playbook/README.md"],
+  "pr_checklist": "work/Work/team-playbook/pr-checklist.md",
+  "design_process": ["work/Work/team-playbook/design.md"],
+  "incident_process": "work/Work/team-playbook/oncall.md",
+
+  "_comment_reviews": "pr-review's files: where reviews are saved, their index and template, the rules learned from past reviews (knowledge), what reviews missed (misses), traps to check before writing code (reviewer_traps), and notes on who reviews what (reviewer_profiles).",
+  "reviews_dir": "work/Work/reviews",
+  "reviews_index": "work/Work/reviews/README.md",
+  "review_template": "work/Work/templates/pr-review.md",
+  "knowledge": "work/Work/reviews/knowledge.md",
+  "misses": "work/Work/reviews/misses.md",
+  "reviewer_traps": "work/harness/reviewer-traps.md",
+  "reviewer_profiles": ["work/Work/people/README.md"],
+
+  "_comment_external_reviewers": "Free-text instructions for reviewers outside the harness that implement and pr-review may call: a review bot, its fix loop, a second-opinion skill, a security review, and when to ask humans.",
+  "external_reviewers": {
+    "bot": "The review bot comments on every push; read its findings before asking a human.",
+    "bot_loop": "Loop: CI green, then fix the bot's findings until it has none.",
+    "second_opinion": "Run the code-review skill on the diff.",
+    "security": "Run the security-review skill for T3 changes.",
+    "humans": "Request review from the code owners."
+  },
+
+  "_comment_learning": "For the learnings skill: your learner profile (what you know, how you like to learn) and the index of your study material.",
+  "learner_profile": ["work/learning/profile.md"],
+  "study_index": "work/learning/00-roadmap.md",
+
+  "_comment_codebase_map": "Optional: a generated map of a big codebase that implement's recall phase can query (`impact` on the files you will touch).",
+  "codebase_map": {
+    "guide": "work/maps/guide.md",
+    "tool": "work/maps/tool.py",
+    "failure_modes": "work/maps/failure-modes.md",
+    "impact": "python3 <tool> impact --repo <checkout> --files <files>",
+    "freshness": "Rebuilt on every pull; trust it only if newer than the change's base."
+  },
+
+  "_comment_loop": "For the `gated` workflow (loop/ engine): your repo profile, build map, test oracle, traps, and where run state is kept.",
+  "loop": {
+    "profile": "work/harness/loop-profile.json",
+    "build_map": "work/harness/build-map.md",
+    "oracle": "work/harness/oracle.md",
+    "reviewer_traps": "work/harness/reviewer-traps.md",
+    "runs": "work/harness/runs"
+  },
+
+  "_comment_whiteboard": "Optional: a shared whiteboard site that pr-review and implement draw on (bin/whiteboard).",
+  "whiteboard": {
+    "url": "https://whiteboard.example.com",
+    "fetch": "your-cli export --site whiteboard --dir {dir}",
+    "server_file": "install/whiteboard-mcp.mjs",
+    "path": "~/bin",
+    "sign_in": "your-cli login"
+  }
+}

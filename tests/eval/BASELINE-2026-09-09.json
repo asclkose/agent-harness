@@ -1,0 +1,16 @@
+{
+  "generated": "2026-09-09T03:07:01Z",
+  "probes": [
+    {"name":"P1_corpus_integrity","score":12,"max":12,"threshold":12,"note":"42665B corpus, fixed seed"},
+    {"name":"P2_prescribed_pattern_keeps_critical","score":3,"max":3,"threshold":3,"note":"99.9% size reduction, lossless on errors"},
+    {"name":"P2_naive_truncation_keeps_critical","score":0,"max":3,"threshold":0,"note":"expected to lose lines; documents the risk"},
+    {"name":"P3_state_survives_compaction","score":4,"max":4,"threshold":4,"note":"phase before=trace_locate after=trace_locate"},
+    {"name":"P4_resident_within_budget","score":1,"max":1,"threshold":1,"note":"6988 tok resident / budget 9000; 93 skills"},
+    {"name":"P4_deferred_ratio","score":43.6,"max":999,"threshold":5,"note":"want most knowledge deferred, not resident"},
+    {"name":"P5_sums_consistent","score":1,"max":1,"threshold":1,"note":"group billed sums equal totalBilledTokens"},
+    {"name":"P5_fields_complete","score":1,"max":1,"threshold":1,"note":"no null where a number belongs"},
+    {"name":"P6_output_discipline","score":4,"max":4,"threshold":4,"note":"default sizes: tokens=17 gs=20"}
+  ],
+  "regressions": 0,
+  "verdict": "ok"
+}

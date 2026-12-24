@@ -1,0 +1,49 @@
+{
+  "name": "sync-repos",
+  "description": "Bring every repo in a workspace up to date with its remote. Surveys first, rebases only what is safe, escalates anything needing a real decision.",
+  "when": "'sync everything', 'rebase my repos', after time away, or when git-summary shows repos behind or diverged. git-summary reports divergence; this fixes it.",
+  "writes_code": false,
+  "destructive": true,
+  "phases": [
+    {
+      "id": "survey",
+      "do": "`{bin}/git-summary <root> --json`. For each repo record: branch, dirty flags, ahead/behind, upstream presence, and commit age. Read-only. Report the shape of the work before touching anything.",
+      "gate": false
+    },
+    {
+      "id": "fetch",
+      "do": "`git fetch --all --prune` in every repo. Still read-only with respect to working trees - fetch never changes a checkout. Note repos where the remote is unreachable and carry them as SKIP rather than failing the run.",
+      "gate": false
+    },
+    {
+      "id": "plan",
+      "do": "Classify every repo into exactly one bucket, with a reason: FAST-FORWARD (behind, clean, no local commits); REBASE (behind with local commits, clean tree); NEEDS-HUMAN (dirty tree, diverged with pushed commits, detached HEAD, open review on the branch, or a submodule change); SKIP (already current, no upstream, remote unreachable). Report the plan and the counts before executing.",
+      "gate": true
+    },
+    {
+      "id": "sync",
+      "do": "Work one repo at a time. FAST-FORWARD: `git merge --ff-only`. REBASE: `git rebase` onto the upstream; on conflict, resolve only where the intent is unambiguous, then re-run the project's test command before continuing. Any repo that hits a conflict you cannot resolve confidently gets `git rebase --abort` and moves to NEEDS-HUMAN - leaving a repo mid-rebase is worse than leaving it behind. Never force-push. Never touch a dirty tree. Never rebase a branch with an open review.",
+      "loop": {
+        "max_iterations": 3,
+        "until": "every FAST-FORWARD and REBASE repo is either synced with tests green, or moved to NEEDS-HUMAN with its rebase aborted"
+      },
+      "gate": true
+    },
+    {
+      "id": "verify",
+      "do": "Re-run `{bin}/git-summary --json`. Confirm no repo is left mid-rebase (no REBASE_HEAD), every synced repo is clean, and nothing that was clean before is dirty now. A repo left in a broken intermediate state is the one failure mode that matters here.",
+      "gate": true
+    },
+    {
+      "id": "log",
+      "do": "Record this work so a future agent can reconstruct it. `{bin}/activity log --kind change --scope <path> --summary \"...\" --why \"...\" --how \"...\" --verify \"<suite result>\" --ref <sha>` for every change, one entry per distinct change - not one entry for the whole session. The `why` is mandatory: a change entry without it cannot catch anyone up later, and the fidelity probe will flag it. If anything was learned, run the `retro` workflow rather than burying the lesson in a commit message. Finish with `{bin}/activity views`.",
+      "gate": true
+    },
+    {
+      "id": "report",
+      "do": "Per bucket: what synced, what was skipped and why, and what needs you - with the specific decision each NEEDS-HUMAN repo is waiting on. Call out unpushed local commits older than two weeks as a question, not a fact: still wanted, or drop?",
+      "gate": false
+    }
+  ],
+  "on_exhausted": "Report which repos are still unsynced and the exact conflict or condition blocking each. Every repo that could not be synced must be left in a clean, pre-rebase state - verify that before reporting. Do not force-push or reset --hard to make a repo sync."
+}

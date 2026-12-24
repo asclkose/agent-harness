@@ -1,0 +1,120 @@
+{
+  "name": "project-plan",
+  "description": "Plan a new project end to end: frame it, find prior work, choose an approach, break it into sized and estimated tickets with a critical path, review the plan with the human, then set up its home. Creates nothing outside the workspace without approval.",
+  "when": "'start a project', 'plan this project', 'kick off X', 'I need a project plan', 'break this into tickets', 'roadmap for Y'. For a single design decision without a delivery plan, use `spec`.",
+  "writes_code": false,
+  "tiers": [
+    "T1",
+    "T2",
+    "T3"
+  ],
+  "default_tier": "T2",
+  "phases": [
+    {
+      "id": "frame",
+      "do": "State the goal, the success criteria (measurable), who asked and who decides, the hard deadline if any, and what is out of scope. T1 = up to about a week of work, T2 = a few weeks, T3 = multi-team or a quarter. Tell the user the tier and the planning-time estimate (`{bin}/wf status`) before going further. Ask once if the goal or the decider is unclear. If the workspace documents its design process (`{bin}/wf config` \u2192 `design_process`), decide now whether this work needs a design doc first (big, cross-team or hard to reverse) or a prototype first (small).",
+      "gate": false,
+      "est_min": {
+        "T1": 5,
+        "T2": 10,
+        "T3": 15
+      }
+    },
+    {
+      "id": "recall",
+      "do": "Find what already exists before planning: the workspace's project homes and task list, related tickets and projects in the tracker (Linear), design docs and decision records, prior attempts in git history, and the knowledge base (`{bin}/wf config` \u2192 `knowledge`). Produce an 'already known' list with links, and name the people who own adjacent work.",
+      "loop": {
+        "max_iterations": 2,
+        "until": "a pass finds no new relevant prior work"
+      },
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 5,
+        "T2": 15,
+        "T3": 30
+      }
+    },
+    {
+      "id": "approach",
+      "do": "For each real decision, give at least two viable options with what each makes easy and hard, blast radius and how it fails, then a recommended default. If the team's design process requires a design doc for work of this size, say so and plan it as the first milestone. Follow the workspace's design process when it has one: the doc's required sections (trade-off in the tl;dr, alternatives including doing nothing, failure modes, monitoring, security, rollout with a kill switch, implementation as a stack of independently reviewable PRs) and the questions its reviewers push on most; pre-answer them. As of 2026-11-03: Read `{bin}/../docs/CHANGE-CHECKS.md` -> Proportionate planning: start with outcome/non-goals/files/behavior examples, include layered-control truth tables, seek early engineering/product alignment and do not enlarge scope from table rows. Keep required formal docs and the human decide gate.",
+      "loop": {
+        "max_iterations": 2,
+        "until": "every decision has two or more real options and a recommended default"
+      },
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 5,
+        "T2": 20,
+        "T3": 40
+      }
+    },
+    {
+      "id": "breakdown",
+      "do": "Break the work into milestones and tickets. Each ticket gets: a one-line outcome, its assurance tier (config/tiers.json rubric) and your implement estimate for it, a range you judge from similar past runs (`{bin}/wf past implement --tier <T> --like \"<ticket words>\"`), dependencies, deploy-order constraints, and how it will be verified. Mark the critical path and add explicit buffer (state the percentage and why). Sum to a dated timeline against the deadline. Order tickets by deploy unit (one PR per unit, in deploy order); use the codebase map's `impact` to find every service a milestone touches. For a customer launch, include the workspace's launch checklist as a milestone.",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 10,
+        "T2": 20,
+        "T3": 40
+      }
+    },
+    {
+      "id": "risks",
+      "do": "List risks and unknowns with a likelihood and impact each, the spike that would retire the biggest unknown first, external dependencies (other teams, approvals, reviews) and their lead time. Name the review venue and reviewers the design process calls for, and their lead time.",
+      "gate": false,
+      "est_min": {
+        "T1": 3,
+        "T2": 10,
+        "T3": 20
+      }
+    },
+    {
+      "id": "review_artifact",
+      "do": "Render the plan for review with the plan-review skill: goal, decisions, milestones, tickets with tier and estimate, timeline, risks. Unknowns are unchecked items.",
+      "gate": false,
+      "est_min": {
+        "T1": 5,
+        "T2": 10,
+        "T3": 15
+      }
+    },
+    {
+      "id": "decide",
+      "do": "HUMAN GATE. Address every comment, saying what changed and what was rejected and why. Re-render until no decision is open. Pass with --evidence naming the human's approval.",
+      "gate": true,
+      "human": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 5,
+        "T2": 15,
+        "T3": 30
+      }
+    },
+    {
+      "id": "materialize",
+      "do": "Set up the project's home under `{bin}/wf config` \u2192 `projects_dir` from its template (status, goal, next steps, decisions, the timeline), add the near-term tasks with due dates to the task list (`{bin}/wf config` \u2192 `tasks`), and write ticket drafts into the project folder. Create tickets in the tracker ONLY after the human approves that specific action; agents never file issues on their own. Pass with --evidence listing the files created.",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 5,
+        "T2": 10,
+        "T3": 15
+      }
+    },
+    {
+      "id": "log",
+      "do": "`{bin}/activity log --kind decision --scope <project> --summary \"<plan decided>\" --why \"<why this approach beat the alternatives>\" --how \"<milestones and dates>\"`. Record the options that lost.",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 2,
+        "T2": 3,
+        "T3": 5
+      }
+    }
+  ],
+  "on_exhausted": "Prior-work search or option generation is not converging: the goal is probably underspecified. Stop and ask the decider to narrow it."
+}

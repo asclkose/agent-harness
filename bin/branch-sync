@@ -1,0 +1,745 @@
+#!/usr/bin/env python3
+"""branch-sync: keep the generic `main` and your personal branch in step.
+
+The harness has two kinds of files: the tool (bin/, workflows/, docs/, tests/, ...) and the memory one
+user builds up while using it (activity/: log, learnings, preferences, and the ACTIVITY.md views; the
+full list is `.personal-paths`). `main` carries only the tool. Your personal branch (for example
+`alex`) is main plus your memory, and it is the branch you work on. After each commit there,
+branch-sync copies the commit to main with the personal paths left out, so main stays generic and
+current. Commits made on main from elsewhere are merged back into your branch.
+
+  branch-sync --init [--base main]   once, on your branch: main = this branch minus personal paths
+  branch-sync                        copy new commits to main, then merge outside main commits back
+  branch-sync --status               pending, conflicted, configured
+  branch-sync --continue | --skip | --abort      after a conflict (see --status)
+  branch-sync --install-hook         run the copy step automatically after every commit (git config hook)
+  branch-sync --push                 also push both branches (never forced), each to its own remote
+                                     (branch.<name>.remote: main can go to a public repo, yours stays private)
+
+Each copied commit keeps its author and message and gains a `Synced-From: <sha>` trailer: that trailer
+is the record of what has been copied, so nothing is copied twice. The copy step works in a private
+worktree under the repo's git dir, never in your checkout. It never rewrites history, never forces a
+push, and never fails your commit: a conflict is recorded and reported (brief shows it), not fixed by
+guessing. A commit whose generic half adds private text (bin/publish-check's vocabulary: your config's
+private_terms and publish_terms, ticket keys, your home path, secret shapes) is not copied: amend it on
+your branch and the cleaned version is copied instead.
+
+Exit: 0 done or nothing to do · 1 refused (usage, not set up, history rewritten) · 2 a conflict needs you
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+GUARD = "BRANCH_SYNC_ACTIVE"   # set while branch-sync itself commits, so its own commits never re-trigger it
+PATHS_FILE = ".personal-paths"
+TRAILER = "Synced-From"
+
+
+class Refused(Exception):
+    """A stop that needs the user: (message, exit code)."""
+
+    def __init__(self, msg, code=1):
+        Exception.__init__(self, msg)
+        self.code = code
+
+
+# Git exports these to hooks (GIT_INDEX_FILE=.git/index, ...). Inherited by the git calls made for the
+# private worktree, they would point at the wrong repository/index, so every call drops them and
+# relies on an explicit cwd instead.
+REPO_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
+
+
+def git(*args, **kw):
+    cwd = kw.get("cwd")
+    env = {k: v for k, v in os.environ.items() if k not in REPO_ENV}
+    env.update(kw.get("env") or {})
+    data = kw.get("input")
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    p = subprocess.run(["git"] + list(args), cwd=cwd, env=env, input=data,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if kw.get("check", True) and p.returncode != 0:
+        raise Refused("git %s failed: %s" % (" ".join(args[:3]), p.stderr.decode("utf-8", "replace").strip()))
+    return p if kw.get("raw") else p.stdout.decode("utf-8", "replace").strip()
+
+
+def ok(*args, **kw):
+    kw["check"] = False
+    kw["raw"] = True
+    return git(*args, **kw).returncode == 0
+
+
+class Repo(object):
+    def __init__(self, cwd):
+        self.top = git("rev-parse", "--show-toplevel", cwd=cwd)
+        self.common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=self.top)
+        self.gitdir = git("rev-parse", "--path-format=absolute", "--git-dir", cwd=self.top)
+        self.state = os.path.join(self.common, "branch-sync")
+        self.wt = os.path.join(self.state, "main-worktree")
+        self.conflict_file = os.path.join(self.state, "CONFLICT")
+        self.scanned_file = os.path.join(self.state, "SCANNED")
+        self.blocked_file = os.path.join(self.state, "BLOCKED")   # a copy refused for private text
+        self.base = git("config", "--get", "branchsync.base", cwd=self.top, check=False) or "main"
+        self.personal = git("config", "--get", "branchsync.personal", cwd=self.top, check=False)
+
+    def g(self, *args, **kw):
+        kw.setdefault("cwd", self.top)
+        return git(*args, **kw)
+
+    def branch(self):
+        return self.g("symbolic-ref", "--short", "-q", "HEAD", check=False)
+
+    def busy(self):
+        """A rebase, merge, cherry-pick, revert or bisect is under way in this checkout."""
+        for n in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"):
+            if os.path.exists(os.path.join(self.gitdir, n)):
+                if n == "MERGE_HEAD" and self.merge_done():
+                    continue
+                return n
+        return None
+
+    def merge_done(self):
+        """git still has MERGE_HEAD on disk while the post-merge hook runs: the merge is finished when
+        MERGE_HEAD is already HEAD's second parent."""
+        try:
+            with open(os.path.join(self.gitdir, "MERGE_HEAD")) as f:
+                mh = f.readline().strip()
+        except OSError:
+            return False
+        return bool(mh) and mh == self.g("rev-parse", "-q", "--verify", "HEAD^2", check=False)
+
+    def specs(self, rev="HEAD"):
+        p = self.g("show", "%s:%s" % (rev, PATHS_FILE), raw=True, check=False)
+        if p.returncode != 0:
+            raise Refused("no %s on %s: it lists the personal paths to keep off %s" % (PATHS_FILE, rev, self.base))
+        out = []
+        for line in p.stdout.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                for s in gitignore_like(line):
+                    if s not in out:
+                        out.append(s)
+        if not out:
+            raise Refused("%s lists no paths" % PATHS_FILE)
+        return out
+
+    def conflict(self):
+        """The recorded conflict, or None. A CONFLICT file that exists but cannot be read still counts:
+        something stopped mid-copy, and pretending otherwise would let main drift silently."""
+        return self.record(self.conflict_file, "conflict")
+
+    def blocked(self):
+        """The copy last refused for private text, or None (cleared once everything pending is copied)."""
+        return self.record(self.blocked_file, "blocked-copy")
+
+    def record(self, path, what):
+        if not os.path.lexists(path):
+            return None
+        try:
+            with open(path, "rb") as f:
+                c = json.loads(f.read().decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            c = None
+        if not isinstance(c, dict) or not isinstance(c.get("commit"), str):
+            return {"commit": "?", "subject": "(unreadable %s record: %s)" % (what, path)}
+        c.setdefault("subject", "")
+        return c
+
+    def write(self, path, text):
+        if not os.path.isdir(self.state):
+            os.makedirs(self.state)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+
+    def scanned(self):
+        """The last commit checked for copying, or None when the record is missing or not a commit."""
+        try:
+            with open(self.scanned_file, "rb") as f:
+                s = f.read(200).decode("ascii", "ignore").strip()
+        except OSError:
+            return None
+        if not re.match(r"^[0-9a-f]{40}([0-9a-f]{24})?$", s):
+            return None
+        return s if ok("rev-parse", "--verify", "-q", s + "^{commit}", cwd=self.top) else None
+
+
+def gitignore_like(p):
+    """One .personal-paths line -> git glob pathspecs with gitignore-like meaning (2026-11-04: plain git
+    globs let `*.secret` match only at the top level and `secrets/*` miss subfolders, leaking files):
+    a pattern without a slash matches at any depth, and everything under a matching folder matches."""
+    if p.startswith("!"):
+        raise Refused("%s: negated patterns (%s) are not supported" % (PATHS_FILE, p))
+    anchored = p.startswith("/") or "/" in p.rstrip("/")
+    p = p.strip("/")
+    if not p:
+        raise Refused("%s: an empty pattern ('/') would match everything" % PATHS_FILE)
+    base = p if anchored or p.startswith("**/") else "**/" + p
+    return [base, base + "/**"]
+
+
+def excludes(specs):
+    return [":(exclude,glob)%s" % s for s in specs]
+
+
+def includes(specs):
+    return [":(glob)%s" % s for s in specs]
+
+
+def identity(repo, rev):
+    """Author and committer of `rev`, so a copied commit (or a merge) is attributed like the original
+    instead of to whatever the machine's git config holds."""
+    f = repo.g("log", "-1", "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce", rev).split("\x00")
+    return {"GIT_AUTHOR_NAME": f[0], "GIT_AUTHOR_EMAIL": f[1], "GIT_AUTHOR_DATE": f[2],
+            "GIT_COMMITTER_NAME": f[3], "GIT_COMMITTER_EMAIL": f[4], GUARD: "1"}
+
+
+def checked_out_elsewhere(repo, branch):
+    """Paths of worktrees that have `branch` checked out (moving a checked-out branch's ref under it
+    would make that checkout look like it reverted the change)."""
+    out, path = [], None
+    for line in repo.g("worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = line[9:]
+        elif line == "branch refs/heads/%s" % branch and path:
+            out.append(path)
+    return out
+
+
+def ensure_wt(repo, reset=True):
+    """The private worktree the copies are made in, detached at the tip of base. Rebuilt when missing or
+    broken (a stale .git file after the repo moved, or its admin entry was pruned)."""
+    def add():
+        repo.g("worktree", "prune")
+        if not os.path.isdir(repo.state):
+            os.makedirs(repo.state)
+        repo.g("worktree", "add", "--force", "--detach", "-q", repo.wt, "refs/heads/%s" % repo.base)
+
+    def reset_it():
+        repo.g("checkout", "-q", "--detach", "refs/heads/%s" % repo.base, cwd=repo.wt, check=False)
+        repo.g("reset", "-q", "--hard", "refs/heads/%s" % repo.base, cwd=repo.wt)
+        repo.g("clean", "-fdq", cwd=repo.wt)
+
+    if not os.path.exists(os.path.join(repo.wt, ".git")) or not ok("rev-parse", "--git-dir", cwd=repo.wt):
+        if os.path.lexists(repo.wt):
+            shutil.rmtree(repo.wt, ignore_errors=True)   # our private, disposable worktree
+        add()
+    if reset:
+        try:
+            reset_it()
+        except Refused:
+            shutil.rmtree(repo.wt, ignore_errors=True)
+            add()
+            reset_it()
+
+
+def synced_records(repo):
+    """Per base commit, newest first: the Synced-From values it carries (branch-sync appends its own last,
+    after any the original message already had)."""
+    out = repo.g("log", "refs/heads/%s" % repo.base,
+                 "--format=%%x02%%(trailers:key=%s,valueonly,separator=%%x20)" % TRAILER)
+    # \x02, not \x1e: Python's str.strip()/split() treat \x1c-\x1f as whitespace and would eat the separator
+    return [rec.split() for rec in out.split("\x02")[1:]]
+
+
+def in_reflog(repo, sha):
+    """Whether `sha` was ever a tip of the personal branch on THIS machine (so its disappearance from the
+    history is a local amend/rebase/reset, not a commit from another machine that was never pulled)."""
+    out = repo.g("reflog", "show", "--format=%H", "refs/heads/%s" % repo.personal, check=False)
+    return sha in out.split()
+
+
+def start_point(repo):
+    """(start, done, rewritten_from): copy commits after `start`; `done` = every sha already copied;
+    `rewritten_from` = the last copied sha when local history was rewritten since (else None)."""
+    recs = synced_records(repo)
+    done = set(s for r in recs for s in r)
+    last = next((r[-1] for r in recs if r), None)
+    # a fresh clone's main needs no removal commit; --init then records the start in git config instead
+    last = last or repo.g("config", "--get", "branchsync.start", check=False)
+    if not last:
+        raise Refused("%s has no %s trailer yet: run `branch-sync --init` on your branch first" % (repo.base, TRAILER))
+    if not ok("merge-base", "--is-ancestor", last, "HEAD", cwd=repo.top):
+        if in_reflog(repo, last):
+            return None, done, last
+        raise Refused("the last commit copied to %s (%s) is not in %s here and never was: it most likely came "
+                      "from another machine. Pull that machine's %s first (`git pull`), then run branch-sync "
+                      "again; `branch-sync --mark <sha>` overrides." % (repo.base, last[:12], repo.personal, repo.personal))
+    seen = repo.scanned()
+    if seen and ok("merge-base", "--is-ancestor", last, seen, cwd=repo.top) and \
+            ok("merge-base", "--is-ancestor", seen, "HEAD", cwd=repo.top):
+        return seen, done, None
+    return last, done, None
+
+
+def to_copy(repo, start):
+    """(commit, diff-from) pairs on the personal branch's first-parent line after `start`, oldest first.
+    A plain commit is copied as its diff from its parent; a merge as its diff from its first parent (what
+    it brought in). A merge of base itself back in (every other parent already on base: branch-sync's own
+    merge-back, --init's, or a hand merge) is copied as its diff from the base side, which is exactly
+    what the merge changed on top of base: empty for a clean merge, the resolution after a conflict."""
+    out = []
+    for line in repo.g("rev-list", "--reverse", "--first-parent", "--parents", "%s..HEAD" % start).splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        c, parents = parts[0], parts[1:]
+        frm = parents[0] if parents else c
+        if len(parents) == 2 and ok("merge-base", "--is-ancestor", parents[1], "refs/heads/%s" % repo.base, cwd=repo.top):
+            frm = parents[1]
+        out.append((c, frm))
+    return out
+
+
+def apply_patch(repo, patch, c, what):
+    p = repo.g("apply", "--index", "--3way", "--whitespace=nowarn", "-", cwd=repo.wt, input=patch, raw=True, check=False)
+    if p.returncode != 0:
+        subject = repo.g("log", "-1", "--format=%s", c)
+        repo.write(repo.conflict_file, json.dumps({"commit": c, "subject": subject, "what": what,
+                                                   "detail": p.stderr.decode("utf-8", "replace").strip()[-800:]}))
+        raise Refused("conflict copying %s (%s) to %s.\n  Resolve it in %s (edit, then `git add`), and run "
+                      "`branch-sync --continue`;\n  or `branch-sync --skip` to leave this commit off %s; "
+                      "or `branch-sync --abort` to stop for now."
+                      % (c[:12], subject, repo.base, repo.wt, repo.base), 2)
+
+
+def generic_diff(repo, a, b, specs):
+    return repo.g("diff-tree", "-p", "--binary", "--full-index", "--no-renames", "--no-color",
+                  a, b, "--", ".", *excludes(specs), raw=True).stdout
+
+
+def publish_check():
+    """bin/publish-check as a module, or None when this checkout has no such script."""
+    pc = os.path.join(os.path.dirname(os.path.realpath(__file__)), "publish-check")
+    if not os.path.exists(pc):
+        return None
+    from importlib.machinery import SourceFileLoader
+    return SourceFileLoader("publish_check", pc).load_module()
+
+
+def guard_private(repo, frm, to, specs, msg, ident_rev):
+    """Refuse to put private text on base: the lines and file names the copy adds, its message, and the
+    identity it is committed under. Same vocabulary and scan as the pre-push gate (bin/publish-check),
+    so the copy step never lets through what the push would refuse; without that script nothing is
+    checked here. A refusal is recorded in BLOCKED, which `--status` and `brief` show."""
+    mod = publish_check()
+    if mod is None:
+        return
+    c = to[:12]
+    cfg, problem = mod.load_config()
+    try:
+        if problem:
+            raise mod.Refused(problem)
+        pats = mod.patterns(cfg)
+    except mod.Refused as e:
+        block(repo, to, "not copying %s: %s" % (c, e))
+    text = mod.text_diff(frm, to, excludes(specs), cwd=repo.top)
+    ident = repo.g("log", "-1", "--format=%an <%ae>%n%cn <%ce>", ident_rev)
+    hits = (mod.scan_patch(text, pats, c) + mod.scan_text(msg, pats, "%s message" % c)
+            + mod.scan_text(ident, pats, "%s identity" % c))
+    if hits:
+        shown = "\n".join("    %s  %s  %s" % (h["where"], h["term"], h["line"][:100]) for h in hits[:8])
+        block(repo, to, "not copying %s to %s: it adds private text\n%s\n  next: remove it on your branch "
+                        "(`git commit --amend` for the last commit, `git rebase -i` for older ones; an identity "
+                        "hit: `git config user.name/user.email`, then `git commit --amend --reset-author`); the "
+                        "cleaned commit is copied automatically" % (c, repo.base, shown))
+
+
+def block(repo, commit, why):
+    subject = repo.g("log", "-1", "--format=%s", commit, check=False)
+    repo.write(repo.blocked_file, json.dumps({"commit": commit, "subject": subject, "detail": why}) + "\n")
+    raise Refused(why)
+
+
+def copy_commit(repo, c, specs, frm=None):
+    """Copy one commit to base minus personal paths. Returns 'copied', 'skipped' (nothing generic in it)
+    or raises Refused(code 2) on a conflict, leaving the worktree for the user."""
+    frm = frm or "%s^1" % c
+    patch = generic_diff(repo, frm, c, specs)
+    if not patch.strip():
+        return "skipped"
+    guard_private(repo, frm, c, specs, repo.g("log", "-1", "--format=%B", c), c)
+    apply_patch(repo, patch, c, "copy")
+    return commit_copy(repo, c)
+
+
+def catch_up(repo, old, specs):
+    """Local history was rewritten after `old` was copied (amend, rebase, reset): bring base's generic
+    files from `old`'s state to HEAD's in one commit, so nothing is copied twice and nothing is lost."""
+    head = repo.g("rev-parse", "HEAD")
+    patch = generic_diff(repo, old, head, specs)
+    if patch.strip():
+        guard_private(repo, old, head, specs, "", head)
+        apply_patch(repo, patch, head, "catch-up")
+    msg = ("branch-sync: catch up with %s after its history was rewritten\n\n%s was amended, rebased or reset after "
+           "%s was copied here; this commit carries the net difference in the generic files%s.\n\n%s: %s\n"
+           % (repo.personal, repo.personal, old[:12], "" if patch.strip() else " (none: already in step)", TRAILER, head))
+    old_ref = repo.g("rev-parse", "refs/heads/%s" % repo.base)
+    repo.g("commit", "-q", "--no-verify", "--allow-empty", "-F", "-", cwd=repo.wt, input=msg, env=identity(repo, head))
+    repo.g("update-ref", "-m", "branch-sync: catch up", "refs/heads/%s" % repo.base,
+           repo.g("rev-parse", "HEAD", cwd=repo.wt), old_ref)
+    repo.write(repo.scanned_file, head)
+    return 1
+
+
+def commit_copy(repo, c):
+    if ok("diff", "--cached", "--quiet", cwd=repo.wt):
+        return "skipped"   # the change is already on base (made there too)
+    msg = repo.g("log", "-1", "--format=%B", c, raw=True).stdout
+    msg = repo.g("interpret-trailers", "--trailer", "%s: %s" % (TRAILER, c), input=msg, raw=True).stdout
+    old = repo.g("rev-parse", "refs/heads/%s" % repo.base)
+    repo.g("commit", "-q", "--no-verify", "-F", "-", cwd=repo.wt, input=msg, env=identity(repo, c))
+    new = repo.g("rev-parse", "HEAD", cwd=repo.wt)
+    repo.g("update-ref", "-m", "branch-sync: copy %s" % c[:12], "refs/heads/%s" % repo.base, new, old)
+    return "copied"
+
+
+def guard_base(repo):
+    elsewhere = checked_out_elsewhere(repo, repo.base)
+    if elsewhere:
+        raise Refused("%s is checked out in %s; switch that checkout to another branch so its ref can move"
+                      % (repo.base, ", ".join(elsewhere)))
+
+
+def preflight(repo, hook=False):
+    if not repo.personal:
+        raise Refused("not set up: run `branch-sync --init` on your personal branch")
+    b = repo.branch()
+    if b != repo.personal:
+        raise Refused("run this on %s (now on %s)" % (repo.personal, b or "a detached HEAD"))
+    if repo.busy():
+        raise Refused("a %s is under way here; finish it first" % repo.busy())
+    c = repo.conflict()
+    if c is not None:
+        raise Refused("an earlier copy is still conflicted: %s (%s). `branch-sync --status`" % (c["commit"][:12], c["subject"]), 2)
+    guard_base(repo)
+
+
+def copy_pending(repo, quiet=False):
+    specs = repo.specs()
+    start, done, rewritten = start_point(repo)
+    ensure_wt(repo)
+    if rewritten:
+        catch_up(repo, rewritten, specs)
+        unblock(repo)
+        if not quiet:
+            print("%s's history was rewritten after %s was copied: copied the net difference to %s as one commit"
+                  % (repo.personal, rewritten[:12], repo.base))
+        return 1
+    commits = to_copy(repo, start)
+    copied = 0
+    for c, frm in commits:
+        if c in done:
+            repo.write(repo.scanned_file, c)
+            continue
+        if copy_commit(repo, c, specs, frm) == "copied":
+            copied += 1
+        repo.write(repo.scanned_file, c)
+    if copied and not quiet:
+        print("copied %d commit(s) to %s (%d checked)" % (copied, repo.base, len(commits)))
+    unblock(repo)
+    return copied
+
+
+def unblock(repo):
+    """Everything pending went through (copied or caught up): whatever was blocked is fixed."""
+    if os.path.lexists(repo.blocked_file):
+        os.remove(repo.blocked_file)
+
+
+def outside_commits(repo):
+    """Commits on base, not yet in the personal branch, that branch-sync did not make (no Synced-From)."""
+    out = []
+    for rec in repo.g("log", "--format=%%x02%%H%%x00%%(trailers:key=%s,valueonly)" % TRAILER,
+                      "refs/heads/%s..refs/heads/%s" % (repo.personal, repo.base)).split("\x02")[1:]:
+        h, _, tr = rec.partition("\x00")
+        if h.strip() and not tr.strip():
+            out.append(h.strip())
+    return out
+
+
+def merge_back(repo):
+    """Merge commits made on base from elsewhere (no Synced-From trailer) into the personal branch."""
+    outside = outside_commits(repo)
+    if not outside:
+        return 0
+    specs = repo.specs()
+    # the net change on base since the branches last met: per-commit diff-tree prints nothing for a merge
+    mb = repo.g("merge-base", "HEAD", "refs/heads/%s" % repo.base, check=False)
+    touched = repo.g("diff", "--name-only", mb, "refs/heads/%s" % repo.base, "--", *includes(specs)) if mb else ""
+    touching = [h for h in outside if repo.g("diff-tree", "-m", "--first-parent", "--no-commit-id", "--name-only", "-r", h,
+                                             "--", *includes(specs))]
+    if touched and not touching:
+        touching = outside[:1]
+    if touching:
+        raise Refused("%d commit(s) on %s touch personal paths (%s); merging them would overwrite your memory. "
+                      "Review with `git show %s`, then merge by hand." % (len(touching), repo.base,
+                                                                         ", ".join(t[:12] for t in touching), touching[0][:12]))
+    p = repo.g("merge", "--no-edit", "-q", "refs/heads/%s" % repo.base, raw=True, check=False, env=identity(repo, "HEAD"))
+    if p.returncode != 0:
+        raise Refused("merging %s into %s stopped: %s\n  Resolve it like any merge (or `git merge --abort`)."
+                      % (repo.base, repo.personal, p.stderr.decode("utf-8", "replace").strip() or
+                         p.stdout.decode("utf-8", "replace").strip()), 2)
+    print("merged %d outside commit(s) from %s into %s" % (len(outside), repo.base, repo.personal))
+    return len(outside)
+
+
+def cmd_init(repo, a):
+    b = repo.branch()
+    base = a.base or repo.base
+    if not b or b == base:
+        raise Refused("run --init on your personal branch (create it with `git switch -c <name>`), not on %s" % base)
+    if repo.busy():
+        raise Refused("a %s is under way here; finish it first" % repo.busy())
+    if not ok("rev-parse", "--verify", "-q", "refs/heads/%s" % base, cwd=repo.top):
+        raise Refused("no local branch %s" % base)
+    if repo.g("config", "--get", "branchsync.personal", check=False):
+        raise Refused("already set up (branchsync.personal=%s); `branch-sync --status`" % repo.personal)
+    elsewhere = checked_out_elsewhere(repo, base)
+    if elsewhere:
+        raise Refused("%s is checked out in %s; switch that checkout away first" % (base, ", ".join(elsewhere)))
+    if repo.g("diff", "--cached", "--name-only"):
+        raise Refused("you have staged changes; commit or unstage them first (the init merge needs a clean index)")
+    specs = repo.specs()
+    repo.base, repo.personal = base, b
+    head = repo.g("rev-parse", "HEAD")
+    ensure_wt(repo)
+    # main's tree := this branch's tree minus the personal paths, as one commit on top of main
+    repo.g("read-tree", "-u", "--reset", head, cwd=repo.wt)
+    # -f: a personal file that exists only on this branch is a staged addition in the private worktree
+    repo.g("rm", "-r", "-f", "-q", "--ignore-unmatch", "--", *includes(specs), cwd=repo.wt)
+    same = ok("diff", "--cached", "--quiet", "refs/heads/%s" % base, cwd=repo.wt)
+    if same and ok("merge-base", "--is-ancestor", "refs/heads/%s" % base, head, cwd=repo.top):
+        # main is already this branch minus personal paths (a fresh clone): no commit, no merge needed
+        ensure_wt(repo)
+        repo.g("config", "branchsync.start", head)
+        repo.g("config", "branchsync.personal", b)
+        repo.g("config", "branchsync.base", base)
+        repo.write(repo.scanned_file, head)
+        print("set up: %s already has no personal paths; commits on %s after %s will be copied" % (base, b, head[:12]))
+        print("next: branch-sync --install-hook   (copy every new commit on %s automatically)" % b)
+        return 0
+    msg = ("Ship %s without personal memory\n\n%s now carries the harness only; the memory one user builds up "
+           "(%s) lives on that user's own branch. bin/branch-sync copies each new commit on %s here, minus "
+           "those paths.\n\n%s: %s\n" % (base, base, "see %s" % PATHS_FILE, b, TRAILER, head))
+    old = repo.g("rev-parse", "refs/heads/%s" % base)
+    repo.g("commit", "-q", "--no-verify", "--allow-empty", "-F", "-", cwd=repo.wt, input=msg, env=identity(repo, head))
+    repo.g("update-ref", "-m", "branch-sync --init", "refs/heads/%s" % base, repo.g("rev-parse", "HEAD", cwd=repo.wt), old)
+    # record main's removal as merged into this branch WITHOUT applying it, so it never flows back
+    repo.g("merge", "-s", "ours", "--no-edit", "-q", "-m",
+           "branch-sync: mark %s's personal-memory removal as merged, so it never comes back here" % base,
+           "refs/heads/%s" % base, env=identity(repo, head))
+    repo.g("config", "branchsync.personal", b)
+    repo.g("config", "branchsync.base", base)
+    repo.write(repo.scanned_file, head)
+    print("set up: %s = %s minus the personal paths in %s" % (base, b, PATHS_FILE))
+    print("next: branch-sync --install-hook   (copy every new commit on %s automatically)" % b)
+    return 0
+
+
+def cmd_status(repo, a):
+    if not repo.personal:
+        print("not set up (no branchsync.personal). next: on your branch, `branch-sync --init`")
+        return 1
+    print("personal branch: %s   base: %s   worktree: %s" % (repo.personal, repo.base, repo.wt))
+    hook = repo.g("config", "--get", "hook.branch-sync.command", check=False)
+    print("auto-copy after commit: %s" % ("on" if hook else "off (branch-sync --install-hook)"))
+    c = repo.conflict()
+    if c is not None:
+        print("CONFLICT: copying %s (%s) to %s stopped.\n  %s\n  next: resolve in %s, then --continue | --skip | --abort"
+              % (c["commit"][:12], c["subject"], repo.base, str(c.get("detail", ""))[:300], repo.wt))
+        return 2
+    b = repo.blocked()
+    if b is not None:
+        print("BLOCKED: %s (%s) is not copied to %s, nor anything after it.\n%s"
+              % (b["commit"][:12], b["subject"], repo.base, str(b.get("detail", ""))[:900]))
+        return 2
+    if repo.branch() != repo.personal:
+        print("on %s, not %s: switch to it to compute what is pending" % (repo.branch() or "a detached HEAD", repo.personal))
+        return 1
+    try:
+        start, done, rewritten = start_point(repo)
+    except Refused as e:
+        print("cannot compute pending: %s" % e)
+        return 1
+    specs = repo.specs()
+    pend = [] if rewritten else [c for c, frm in to_copy(repo, start) if c not in done and not
+                                 ok("diff-tree", "-r", "--quiet", frm, c, "--", ".", *excludes(specs), cwd=repo.top)]
+    outside = outside_commits(repo)
+    if rewritten:
+        print("%s's history was rewritten after %s was copied; the next run copies the net difference" % (repo.personal, rewritten[:12]))
+    print("to check for copying: %d commit(s); on %s but not merged into %s: %d" % (len(pend), repo.base, repo.personal, len(outside)))
+    print("next: branch-sync" if pend or outside or rewritten else "in step.")
+    return 0
+
+
+def cmd_resume(repo, a):
+    c = repo.conflict()
+    if c is None:
+        print("no conflict recorded. next: branch-sync --status")
+        return 0
+    if c["commit"] == "?" and not a.abort:
+        raise Refused("the conflict record is unreadable; `branch-sync --abort` clears it (the copy is retried)")
+    if a.abort:
+        ensure_wt(repo)
+        os.remove(repo.conflict_file)
+        print("stopped; %s will be tried again next run (use --skip to leave it off %s)" % (c["commit"][:12], repo.base))
+        return 0
+    if a.skip:
+        ensure_wt(repo)
+        os.remove(repo.conflict_file)
+        if c.get("what") == "catch-up":
+            # the copy point must move past the rewrite, or the same catch-up would be tried forever
+            a.mark = c["commit"]
+            cmd_mark(repo, a)
+        else:
+            repo.write(repo.scanned_file, c["commit"])
+        print("left %s off %s" % (c["commit"][:12], repo.base))
+    else:  # --continue
+        guard_base(repo)
+        if repo.g("diff", "--name-only", "--diff-filter=U", cwd=repo.wt):
+            raise Refused("unresolved files remain in %s; edit them and `git add`" % repo.wt, 2)
+        repo.g("add", "-u", cwd=repo.wt)
+        if c.get("what") == "catch-up":
+            os.remove(repo.conflict_file)
+            msg = "branch-sync: catch up with %s after its history was rewritten\n\n%s: %s\n" % (repo.personal, TRAILER, c["commit"])
+            old = repo.g("rev-parse", "refs/heads/%s" % repo.base)
+            repo.g("commit", "-q", "--no-verify", "--allow-empty", "-F", "-", cwd=repo.wt, input=msg, env=identity(repo, c["commit"]))
+            repo.g("update-ref", "refs/heads/%s" % repo.base, repo.g("rev-parse", "HEAD", cwd=repo.wt), old)
+            repo.write(repo.scanned_file, c["commit"])
+            print("caught %s up with %s" % (repo.base, c["commit"][:12]))
+            return cmd_sync(repo, a)
+        commit_copy(repo, c["commit"])
+        repo.write(repo.scanned_file, c["commit"])
+        os.remove(repo.conflict_file)
+        print("copied %s to %s" % (c["commit"][:12], repo.base))
+    return cmd_sync(repo, a)
+
+
+def cmd_mark(repo, a):
+    """After a history rewrite: record that everything up to <sha> on the personal branch is handled."""
+    sha = repo.g("rev-parse", "--verify", a.mark + "^{commit}")
+    if not ok("merge-base", "--is-ancestor", sha, "HEAD", cwd=repo.top):
+        raise Refused("%s is not in %s's history" % (sha[:12], repo.branch()))
+    guard_base(repo)
+    ensure_wt(repo)
+    msg = "branch-sync: mark %s as the copy point after a history rewrite\n\n%s: %s\n" % (sha[:12], TRAILER, sha)
+    old = repo.g("rev-parse", "refs/heads/%s" % repo.base)
+    repo.g("commit", "-q", "--no-verify", "--allow-empty", "-F", "-", cwd=repo.wt, input=msg, env=identity(repo, sha))
+    repo.g("update-ref", "refs/heads/%s" % repo.base, repo.g("rev-parse", "HEAD", cwd=repo.wt), old)
+    repo.write(repo.scanned_file, sha)
+    print("marked %s; commits after it will be copied" % sha[:12])
+    return 0
+
+
+def cmd_sync(repo, a):
+    preflight(repo)
+    copied = copy_pending(repo)
+    merged = merge_back(repo)
+    if not copied and not merged:
+        print("nothing to copy or merge: %s and %s are in step. next: branch-sync --status" % (repo.base, repo.personal))
+    if a.push:
+        # each branch goes to its own remote (main may be public, your branch private); same remote = one
+        # push. Your branch's remote is never guessed: in a clone of a public main, origin IS the public repo.
+        mine = repo.g("config", "--get", "branch.%s.remote" % repo.personal, check=False)
+        if not mine:
+            raise Refused("no remote set for %s; --push never guesses one (origin may be a public repo). next: "
+                          "`git config branch.%s.remote <your private remote>`" % (repo.personal, repo.personal))
+        mod = publish_check()
+        public = repo.g("config", "--get", "publish.remote", check=False)
+        mine_url = repo.g("remote", "get-url", "--push", mine, check=False)
+        if mod is not None and public and mod.is_public(mine, mine_url, public):
+            raise Refused("%s's remote %s is the public repository (publish.remote %s); refusing to push your "
+                          "memory there" % (repo.personal, mine, public))
+        theirs = repo.g("config", "--get", "branch.%s.remote" % repo.base, check=False) or mine
+        plan = {}
+        # yours first: a refusal at the public gate must not leave your own branch unpushed
+        for branch, remote in ((repo.personal, mine), (repo.base, theirs)):
+            plan.setdefault(remote, []).append(branch)
+        for remote, branches in plan.items():
+            p = repo.g("push", remote, *["refs/heads/%s" % b for b in branches], raw=True, check=False)
+            if p.returncode != 0:
+                raise Refused("push of %s to %s failed (nothing forced): %s"
+                              % (" and ".join(branches), remote, p.stderr.decode("utf-8", "replace").strip()))
+            print("pushed %s to %s" % (" and ".join(branches), remote))
+    return 0
+
+
+def cmd_hook(repo):
+    """post-commit: copy quietly; never fail (the commit already happened), but say why it did nothing."""
+    if os.environ.get(GUARD) or not repo.personal or repo.branch() != repo.personal:
+        return 0
+    if repo.busy():
+        return 0   # each pick of a rebase commits; the post-rewrite hook (or the next commit) catches up
+    try:
+        preflight(repo, hook=True)
+        n = copy_pending(repo, quiet=True)
+        if n:
+            sys.stderr.write("branch-sync: copied %d commit(s) to %s\n" % (n, repo.base))
+    except Refused as e:
+        sys.stderr.write("branch-sync: did not copy to %s: %s\n" % (repo.base, e))
+    except Exception as e:  # a broken sync must never get in the way of committing
+        sys.stderr.write("branch-sync: non-fatal error: %s\n" % e)
+    return 0
+
+
+def cmd_hook_install(repo, remove=False):
+    if remove:
+        repo.g("config", "--unset-all", "hook.branch-sync.event", check=False)
+        repo.g("config", "--unset-all", "hook.branch-sync.command", check=False)
+        print("auto-copy off")
+        return 0
+    # A config hook runs in the worktree's top level; git appends hook arguments to the command, which
+    # branch-sync ignores. A worktree on an old branch without the script is a quiet no-op.
+    # post-merge: `git merge`/`git pull` commit without post-commit; post-rewrite: after an amend or a
+    # finished rebase the net difference is copied at once
+    repo.g("config", "--replace-all", "hook.branch-sync.event", "post-commit")
+    repo.g("config", "--add", "hook.branch-sync.event", "post-merge")
+    repo.g("config", "--add", "hook.branch-sync.event", "post-rewrite")
+    repo.g("config", "hook.branch-sync.command", "[ ! -x bin/branch-sync ] || bin/branch-sync --hook")
+    print("auto-copy on: every commit on %s is copied to %s right after it is made" % (repo.personal or "your branch", repo.base))
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="branch-sync", description=__doc__.split("\n")[0])
+    ap.add_argument("--init", action="store_true")
+    ap.add_argument("--base", default=None)
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--continue", dest="cont", action="store_true")
+    ap.add_argument("--skip", action="store_true")
+    ap.add_argument("--abort", action="store_true")
+    ap.add_argument("--mark", metavar="SHA")
+    ap.add_argument("--push", action="store_true")
+    ap.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--install-hook", action="store_true")
+    ap.add_argument("--uninstall-hook", action="store_true")
+    a, _extra = ap.parse_known_args(argv)   # a config hook may append arguments
+    try:
+        repo = Repo(os.getcwd())
+        if a.hook:
+            return cmd_hook(repo)
+        if a.init:
+            return cmd_init(repo, a)
+        if a.status:
+            return cmd_status(repo, a)
+        if a.install_hook or a.uninstall_hook:
+            return cmd_hook_install(repo, remove=a.uninstall_hook)
+        if a.cont or a.skip or a.abort:
+            return cmd_resume(repo, a)
+        if a.mark:
+            return cmd_mark(repo, a)
+        return cmd_sync(repo, a)
+    except Refused as e:
+        sys.stderr.write("branch-sync: %s\n" % e)
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

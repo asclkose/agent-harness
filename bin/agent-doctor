@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""agent-doctor - audit your Claude Code install for conflicts and context bloat.
+
+Answers "will adding this extension break something?" with measurements instead of vibes.
+
+Checks, in order of how much they hurt:
+  0. HOOK SCRIPT EXISTS- a MISSING PreToolUse script fails CLOSED and blocks every tool
+                         call. Not the same as the fail-open parse-error path.
+  1. HOOK COLLISIONS   - two tools on the same lifecycle event. Stop and PreToolUse are the
+                         dangerous ones: they change control flow, not just context.
+  2. GUARD BYPASS      - a PreToolUse command *rewriter* installed under a PreToolUse
+                         *security guard*. The text the guard matches stops being the text
+                         that runs. This is a security regression, not a style issue.
+  3. MCP TOOL SCHEMAS  - configured-but-unused MCP servers. Their tool schemas load into the
+                         system prompt every session and ride the cached prefix every turn.
+                         Usually a FAR larger resident cost than skill descriptions.
+  4. CONTEXT TAX       - skill `description:` lines are resident in EVERY session. Bodies are
+                         not (progressive disclosure). Measures both so you can see the split.
+  5. DANGLING LINKS    - a broken symlink into ~/.claude fails SILENTLY. A dangling
+                         AGENTS.md means the memory file stops loading and nothing says so.
+  6. MEMORY FILE SIZE  - CLAUDE.md / AGENTS.md load every session in every project.
+  6. SINGLE-SLOT KEYS  - statusLine, outputStyle: last writer wins, silently.
+  7. DUPLICATE CATEGORY- two tools doing the same job (two code graphs, two memory layers).
+
+  agent-doctor            human report
+  agent-doctor --json     machine-readable
+  agent-doctor --quiet    findings only, no OK lines
+
+Exit: 0 clean · 1 warnings · 2 hard conflicts · 3 could not read config
+"""
+from __future__ import print_function
+
+import argparse
+import json
+import os
+import re
+import sys
+
+HOME = os.path.expanduser("~")
+CLAUDE = os.environ.get("CLAUDE_CONFIG_DIR", os.path.join(HOME, ".claude"))
+
+# Events where a second registration changes control flow rather than just adding context.
+CONTROL_FLOW_EVENTS = {"Stop", "PreToolUse", "SubagentStop", "PreCompact"}
+
+# Tools known to register hooks, and where. Used to warn *before* you install.
+KNOWN_HOOKS = {
+    "claude-mem":  ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"],
+    "rtk":         ["PreToolUse"],
+    "graphify":    ["PreToolUse"],
+    "ponytail":    ["SessionStart"],
+    "caveman":     ["PreToolUse", "statusLine"],
+    "codeburn":    ["PreToolUse"],
+    "lavish":      ["SessionStart"],
+    "herdr":       ["SessionStart"],
+}
+REWRITERS = {"rtk", "caveman"}          # mutate the command before it runs
+DUPLICATE_CATEGORIES = {
+    "code knowledge graph": ["graphify", "codegraph"],
+    "output compression":   ["rtk", "headroom", "caveman"],
+    "persistent memory":    ["claude-mem", "cipher", "mem0"],
+}
+
+TOKENS_PER_BYTE = 0.25  # ~4 bytes/token; fine for relative comparisons
+
+_DEFAULT_VAR = re.compile(r"\$\{(\w+)(:?-)([^}]*)\}")
+
+
+def expand_path_token(tok):
+    """Expand a script token the way the hook's shell would.
+
+    os.path.expandvars leaves `${HOME-}` / `${X:-y}` untouched, and $CLAUDE_PROJECT_DIR is only
+    set inside a session — so both used to resolve to nonexistent paths, which reported real
+    scripts as missing and assumed them decision-emitting.
+    """
+    tok = tok.strip("'\"\\;()")
+
+    def sub(m):
+        name, op, default = m.groups()
+        val = os.environ.get(name)
+        if val is None or (op == ":-" and val == ""):
+            return default
+        return val
+
+    tok = _DEFAULT_VAR.sub(sub, tok)
+    env = dict(os.environ)
+    env.setdefault("CLAUDE_PROJECT_DIR", os.getcwd())
+    tok = re.sub(r"\$\{?(\w+)\}?", lambda m: env.get(m.group(1), m.group(0)), tok)
+    return os.path.expanduser(tok)
+
+
+def script_tokens(cmd):
+    """Every .py/.sh path a hook command references, expanded."""
+    out = []
+    for tok in cmd.split():
+        t = expand_path_token(tok)
+        if t.endswith((".py", ".sh")):
+            out.append(t)
+    return out
+
+
+def is_existence_guarded(cmd, path):
+    """True when the command itself tests for the script before running it (`[ -f X ] && ...`),
+    so a missing file is a no-op, not a failure."""
+    for m in re.finditer(r"-[fxre]\s+(\S+)", cmd):
+        if expand_path_token(m.group(1)) == path:
+            return True
+    return False
+
+
+class Report(object):
+    def __init__(self):
+        self.hard = []
+        self.warn = []
+        self.ok = []
+        self.facts = {}
+
+    def add_hard(self, title, detail, fix):
+        self.hard.append({"title": title, "detail": detail, "fix": fix})
+
+    def add_warn(self, title, detail, fix):
+        self.warn.append({"title": title, "detail": detail, "fix": fix})
+
+    def add_ok(self, msg):
+        self.ok.append(msg)
+
+
+def read_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def settings_files():
+    out = []
+    for name in ("settings.json", "settings.local.json"):
+        p = os.path.join(CLAUDE, name)
+        if os.path.exists(p):
+            out.append(p)
+    return out
+
+
+def collect_hooks(rep):
+    """Map event -> list of (source_file, command)."""
+    events = {}
+    for path in settings_files():
+        cfg = read_json(path) or {}
+        for event, entries in (cfg.get("hooks") or {}).items():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                for hook in (entry or {}).get("hooks") or []:
+                    cmd = hook.get("command") or hook.get("type") or "?"
+                    events.setdefault(event, []).append(
+                        (os.path.basename(path), cmd)
+                    )
+    # project-level settings in the cwd
+    for p in (".claude/settings.json", ".claude/settings.local.json"):
+        cfg = read_json(p)
+        if not cfg:
+            continue
+        for event, entries in (cfg.get("hooks") or {}).items():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                for hook in (entry or {}).get("hooks") or []:
+                    events.setdefault(event, []).append(
+                        (p, hook.get("command") or "?")
+                    )
+    return events
+
+
+DECISION_MARKERS = (
+    '"decision"', "'decision'", "permissiondecision", "hookspecificoutput",
+    '"continue"', '"stopreason"', '"systemmessage"',
+)
+
+
+def hook_emits_decision(cmd):
+    """True if a hook can actually change control flow.
+
+    Two hooks on the same event only *conflict* if both return a verdict. A passive
+    notifier that always exits 0 and prints nothing is additive — flagging it as a
+    conflict is a false positive, and false positives train people to ignore the tool.
+    Unreadable scripts are assumed decisive (fail-safe toward warning).
+    """
+    path = None
+    toks = cmd.split()
+    for i, tok in enumerate(toks):
+        if not expand_path_token(tok).endswith((".py", ".sh")):
+            continue
+        # Rejoin with earlier tokens so an unquoted path with spaces still resolves.
+        for j in range(i, -1, -1):
+            cand = expand_path_token(" ".join(toks[j:i + 1]))
+            if os.path.exists(cand):
+                path = cand
+                break
+        if path:
+            break
+    if path is None:
+        return True
+    try:
+        with open(path) as fh:
+            src = fh.read().lower()
+    except Exception:
+        return True
+    if any(m in src for m in DECISION_MARKERS):
+        return True
+    # A non-zero exit is itself a verdict on PreToolUse (block).
+    return bool(re.search(r"^\s*(exit|sys\.exit\(?)\s*\(?[1-9]", src, re.M))
+
+
+def check_hooks(rep, events):
+    rep.facts["hookEvents"] = {k: len(v) for k, v in events.items()}
+    collisions = 0
+    for event, regs in sorted(events.items()):
+        if len(regs) < 2:
+            continue
+        deciders = [(s, c) for s, c in regs if hook_emits_decision(c)]
+        srcs = ["%s -> %s" % (s, (c[:70] + "...") if len(c) > 70 else c) for s, c in regs]
+        passive = len(regs) - len(deciders)
+        if event in CONTROL_FLOW_EVENTS and len(deciders) > 1:
+            collisions += 1
+            rep.add_hard(
+                "%d decision-emitting hooks on %s" % (len(deciders), event),
+                "All run, and more than one returns a verdict. Which wins is not something "
+                "to rely on. On Stop this decides continue-vs-halt; on PreToolUse it decides "
+                "allow-vs-block.\n    " + "\n    ".join(srcs),
+                "Keep one decision-maker per control-flow event. Merge the logic into a "
+                "single dispatcher script if you need both behaviors.",
+            )
+        elif event in CONTROL_FLOW_EVENTS:
+            rep.add_ok(
+                "%d hooks on %s, but only %d emits a decision (%d passive) — additive, "
+                "not a conflict" % (len(regs), event, len(deciders), passive)
+            )
+        else:
+            rep.add_warn(
+                "%d hooks on %s" % (len(regs), event),
+                "Additive, not fatal: all run. Costs startup latency and injected context.\n    "
+                + "\n    ".join(srcs),
+                "Fine to leave. Trim if session start feels slow.",
+            )
+    rep.facts["hookCollisions"] = collisions
+    if not any(len(v) > 1 for v in events.values()):
+        rep.add_ok("no hook collisions (%d event(s) registered)" % len(events))
+
+
+def check_guard_bypass(rep, events):
+    pre = events.get("PreToolUse") or []
+    if len(pre) < 2:
+        return
+    cmds = " ".join(c.lower() for _s, c in pre)
+    looks_guard = any(w in cmds for w in ("guard", "block", "deny", "protect", "policy"))
+    rewriter = [w for w in REWRITERS if w in cmds]
+    if looks_guard and rewriter:
+        rep.add_hard(
+            "possible guard bypass: rewriter + security guard on PreToolUse",
+            "A command rewriter (%s) is registered alongside what looks like a security "
+            "guard. If the guard pattern-matches command text, the text it inspects is not "
+            "reliably the text that executes." % ", ".join(rewriter),
+            "Remove the rewriter, or move the guard to a layer that sees the final command.",
+        )
+
+
+def hook_scripts(events):
+    """Resolve PreToolUse/Stop hook commands to script files we can read."""
+    paths = []
+    for event in ("PreToolUse", "Stop", "SubagentStop", "PreCompact"):
+        for _src, cmd in events.get(event, []):
+            for t in script_tokens(cmd):
+                if os.path.exists(t):
+                    paths.append((event, t))
+    return paths
+
+
+PROD_TOKENS = ("prod", "production", "prd", "live")
+MUTATING_VERBS = (
+    "delete", "terminate", "destroy", "apply", "put", "create", "update", "modify",
+    "remove", "drop", "truncate", "write", "push", "deploy", "rm", "kill", "scale",
+)
+READ_VERBS = ("get", "list", "describe", "logs", "plan", "read", "select", "show", "diff")
+
+
+def check_guard_quality(rep, events):
+    """Two learnings that cost real incidents, checked mechanically."""
+    for event, path in hook_scripts(events):
+        try:
+            with open(path) as fh:
+                src = fh.read()
+        except Exception:
+            continue
+        low = src.lower()
+        name = os.path.basename(path)
+
+        # 1. Verb-anchored prod detection.
+        if event == "PreToolUse" and any(t in low for t in PROD_TOKENS):
+            has_mut = any(v in low for v in MUTATING_VERBS)
+            has_read_allow = any(v in low for v in READ_VERBS)
+            if not has_mut:
+                rep.add_hard(
+                    "%s matches prod names without any mutating verb" % name,
+                    "A guard that blocks on the appearance of a prod token alone also blocks "
+                    "prod READS. That silently disables the ability to inspect prod, which is "
+                    "the one thing a verification step must be able to do.",
+                    "Anchor on the mutating verb AND the prod target. Add a regression test "
+                    "in both directions: mutating verb blocked, read allowed.",
+                )
+            elif not has_read_allow:
+                rep.add_warn(
+                    "%s may not explicitly allow prod reads" % name,
+                    "Mutating verbs are matched, but no read verb (get/list/describe/logs/"
+                    "plan) appears, so there may be no test that prod reads stay allowed.",
+                    "Add negative tests: `kubectl get` / `terraform plan` against prod must "
+                    "still pass the guard.",
+                )
+            else:
+                rep.add_ok("%s: prod detection looks verb-anchored" % name)
+
+        # 2. Hooks must fail OPEN on their own parse errors.
+        if "json" in low and ("load" in low or "loads" in low):
+            guarded = any(
+                p in low
+                for p in ("except", "try:", "|| exit 0", "|| true", "2>/dev/null")
+            )
+            exits_nonzero_broadly = "sys.exit(2)" in low or "exit 2" in low
+            if not guarded and exits_nonzero_broadly:
+                rep.add_warn(
+                    "%s may fail CLOSED on a parse error" % name,
+                    "A %s hook that raises on malformed input can brick every session. "
+                    "Hook bugs should never be able to block all work." % event,
+                    "Wrap input parsing in try/except and fail open (exit 0) on parse "
+                    "failure; fail closed only on a real policy match.",
+                )
+
+
+def frontmatter_description(text):
+    """Extract a SKILL.md description, handling YAML block scalars.
+
+    `description: |` / `>` puts the real text on following indented lines. Measuring only
+    the `description:` line undercounts those by 10-30x, which would make the resident-token
+    estimate useless for exactly the skills that cost the most.
+    """
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return ""  # no frontmatter: a `description:` in the body is not a description
+    start = 1
+    for i in range(start, len(lines)):
+        line = lines[i]
+        if line.strip() == "---" and i > start:
+            break
+        if not line.startswith("description:"):
+            continue
+        rest = line[len("description:"):].strip()
+        if rest and rest[0] not in "|>":
+            return rest
+        # Block scalar: collect the following more-indented lines.
+        out = []
+        for j in range(i + 1, len(lines)):
+            nxt = lines[j]
+            if nxt.strip() == "---":
+                break
+            if nxt.strip() == "":
+                out.append("")
+                continue
+            if not nxt.startswith((" ", "\t")):
+                break
+            out.append(nxt.strip())
+        return " ".join(x for x in out if x)
+    return ""
+
+
+def enabled_plugin_roots():
+    """Install dirs of the plugins that are actually enabled.
+
+    Walking all of ~/.claude/plugins counted every skill in every downloaded marketplace
+    catalog (plugins/marketplaces/*) plus stale cached versions — none of which load. Falls
+    back to the whole dir when the install manifest is unreadable, erring toward overcounting.
+    """
+    pdir = os.path.join(CLAUDE, "plugins")
+    manifest = read_json(os.path.join(pdir, "installed_plugins.json"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("plugins"), dict):
+        return [pdir]
+    enabled = {}
+    for path in settings_files() + [".claude/settings.json", ".claude/settings.local.json"]:
+        for name, on in ((read_json(path) or {}).get("enabledPlugins") or {}).items():
+            enabled[name] = bool(on)
+    roots = []
+    for name, installs in manifest["plugins"].items():
+        if not enabled.get(name):
+            continue
+        for inst in installs if isinstance(installs, list) else []:
+            ip = (inst or {}).get("installPath")
+            if ip:
+                roots.append(ip)
+    return roots
+
+
+def check_skills(rep):
+    roots = [
+        os.path.join(CLAUDE, "skills"),
+        os.path.join(HOME, ".agents", "skills"),
+    ] + enabled_plugin_roots() + [
+        os.path.join(HOME, ".aim", "cc-plugins"),
+        ".claude/skills",
+    ]
+    desc_bytes = 0
+    body_bytes = 0
+    count = 0
+    # Skills are commonly SYMLINKED into the agent dir (that is how this repo installs
+    # them, so `git pull` updates them in place). os.walk skips symlinked directories by
+    # default, which silently undercounts exactly those skills. Follow links, and dedupe
+    # on realpath so the same SKILL.md reached by two roots is counted once and symlink
+    # loops cannot spin.
+    seen = set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, files in os.walk(root, followlinks=True):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules")]
+            if "SKILL.md" not in files:
+                continue
+            p = os.path.join(dirpath, "SKILL.md")
+            real = os.path.realpath(p)
+            if real in seen:
+                continue
+            seen.add(real)
+            try:
+                with open(p) as fh:
+                    txt = fh.read()
+            except Exception:
+                continue
+            count += 1
+            body_bytes += len(txt)
+            desc_bytes += len(frontmatter_description(txt))
+    resident = int(desc_bytes * TOKENS_PER_BYTE)
+    deferred = int(body_bytes * TOKENS_PER_BYTE)
+    rep.facts["skillCount"] = count
+    rep.facts["residentSkillTokens"] = resident
+    rep.facts["deferredSkillTokens"] = deferred
+    if count == 0:
+        rep.add_ok("no skills installed")
+        return
+    avg = int(desc_bytes / float(count) * TOKENS_PER_BYTE)
+    msg = (
+        "%d skills: ~%s tokens resident in every session (avg ~%d/skill); "
+        "~%s tokens correctly deferred to on-demand bodies"
+        % (count, "{:,}".format(resident), avg, "{:,}".format(deferred))
+    )
+    if resident > 10000:
+        rep.add_hard(
+            "skill descriptions cost ~%s tokens every session" % "{:,}".format(resident),
+            msg + ".\n    That is charged before you type anything, and again per subagent.",
+            "Uninstall skill packs you don't use. A 200+ skill bundle is a permanent tax.",
+        )
+    elif resident > 4000:
+        rep.add_warn("skill description budget is getting large", msg, "Prune unused packs.")
+    else:
+        rep.add_ok(msg)
+
+
+def check_mcp_coverage(rep, days=30):
+    """Configured-but-unused MCP servers are the largest resident cost, not skills.
+
+    Every configured server's tool schemas are loaded into the system prompt and carried in
+    the cached prefix on EVERY turn, used or not. Measured on one real install: 61 unused
+    tool schemas across 2 servers dwarfed the entire skill-description budget. Skill
+    descriptions were ~6.6k tokens; the system prompt + tool schemas were ~123k.
+    """
+    import datetime as _dt
+
+    cfg = read_json(os.path.join(HOME, ".claude.json")) or {}
+    servers = list((cfg.get("mcpServers") or {}).keys())
+    for _proj, pv in (cfg.get("projects") or {}).items():
+        for s in ((pv or {}).get("mcpServers") or {}):
+            if s not in servers:
+                servers.append(s)
+    if not servers:
+        rep.add_ok("no MCP servers configured (no tool-schema overhead)")
+        return
+
+    since = (_dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None) - _dt.timedelta(days=days)).strftime("%Y-%m-%d")
+    used = {}
+    roots = [os.path.join(d) for d in config_dirs_projects()]
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _d, files in os.walk(root):
+            for fn in files:
+                if not fn.endswith(".jsonl"):
+                    continue
+                try:
+                    fh = open(os.path.join(dirpath, fn))
+                except IOError:
+                    continue
+                with fh:
+                    for line in fh:
+                        if "mcp__" not in line:
+                            continue
+                        try:
+                            d = json.loads(line)
+                        except ValueError:
+                            continue
+                        if (d.get("timestamp") or "")[:10] < since:
+                            continue
+                        msg = d.get("message") or {}
+                        content = msg.get("content") if isinstance(msg, dict) else None
+                        if not isinstance(content, list):
+                            continue
+                        for b in content:
+                            if isinstance(b, dict) and b.get("type") == "tool_use":
+                                nm = b.get("name") or ""
+                                if nm.startswith("mcp__"):
+                                    srv = nm.split("__")[1] if "__" in nm[5:] + "__" else ""
+                                    parts = nm.split("__")
+                                    srv = parts[1] if len(parts) > 2 else ""
+                                    used.setdefault(srv, set()).add(nm)
+
+    rep.facts["mcpServers"] = servers
+    rep.facts["mcpToolsUsed"] = {k: len(v) for k, v in used.items()}
+    unused = [s for s in servers if not used.get(s)]
+    for s in servers:
+        n = len(used.get(s, ()))
+        if n:
+            rep.add_ok("MCP %s: %d distinct tool(s) used in %dd" % (s, n, days))
+    if unused:
+        rep.add_warn(
+            "%d MCP server(s) configured but never used in %dd: %s"
+            % (len(unused), days, ", ".join(unused)),
+            "Their tool schemas load into the system prompt every session and ride along in "
+            "the cached prefix on every turn, whether or not you call them. This is usually "
+            "a far larger resident cost than skill descriptions.",
+            "Remove or trim them: " + "  ".join("claude mcp remove '%s'" % s for s in unused),
+        )
+
+
+def config_dirs_projects():
+    out = []
+    multi = os.environ.get("CLAUDE_CONFIG_DIRS")
+    single = os.environ.get("CLAUDE_CONFIG_DIR")
+    if multi:
+        out += [d for d in multi.split(os.pathsep) if d]
+    elif single:
+        out.append(single)
+    else:
+        out.append(os.path.expanduser("~/.claude"))
+    return [os.path.join(d, "projects") for d in out]
+
+
+def check_hook_scripts_exist(rep, events):
+    """Every registered hook script must exist.
+
+    A MISSING PreToolUse script is not the same as a parse error. A guard is deliberately
+    written to fail OPEN on malformed input so a hook bug cannot brick a session — but when the
+    script itself is absent the hook command fails, and a failed PreToolUse fails CLOSED. One
+    archived directory silently converted a prod-safety guard into a total Bash outage.
+    Catch it at audit time instead of at tool time.
+    """
+    missing = []
+    for event, regs in sorted(events.items()):
+        for src, cmd in regs:
+            for path in sorted(set(script_tokens(cmd))):
+                if not os.path.exists(path) and not is_existence_guarded(cmd, path):
+                    missing.append((event, src, path))
+    rep.facts["missingHookScripts"] = ["%s:%s" % (e, p) for e, _s, p in missing]
+    if not missing:
+        rep.add_ok("every registered hook script exists (%d event(s))" % len(events))
+        return
+    detail = "\n    ".join("%s (from %s) -> %s" % (e, s, p) for e, s, p in missing)
+    fatal = [m for m in missing if m[0] in ("PreToolUse", "Stop")]
+    if fatal:
+        rep.add_hard(
+            "%d registered hook script(s) do not exist, including on %s"
+            % (len(missing), ", ".join(sorted(set(m[0] for m in fatal)))),
+            "A missing PreToolUse script fails CLOSED and blocks every matching tool call; a "
+            "missing Stop script kills the loop engine. This is not the same as the fail-open "
+            "parse-error path — the command itself cannot run.\n    " + detail,
+            "Restore the script, or remove the hook entry. Prefer real files over a symlink "
+            "into another repo: archiving that repo breaks the hook silently.")
+    else:
+        rep.add_warn(
+            "%d registered hook script(s) do not exist" % len(missing),
+            "These hooks fail every time they fire.\n    " + detail,
+            "Restore the scripts or remove the entries.")
+
+
+def check_dangling_links(rep):
+    """A broken symlink into ~/.claude fails SILENTLY — the file simply is not there.
+
+    This repo installs by symlinking on purpose, so moving or renaming the repo breaks every
+    link at once. A dangling AGENTS.md means the global memory file stops loading and nothing
+    announces it: sessions just quietly lose their standing instructions. Found exactly that
+    way after a repo rename.
+    """
+    roots = [CLAUDE, os.path.join(CLAUDE, "skills"), os.path.join(CLAUDE, "hooks"),
+             os.path.join(HOME, ".local", "bin"), os.path.join(HOME, ".config")]
+    broken = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(root, n)
+            if os.path.islink(p) and not os.path.exists(p):
+                broken.append((p, os.readlink(p)))
+    rep.facts["danglingLinks"] = [b[0] for b in broken]
+    if not broken:
+        rep.add_ok("no dangling symlinks in the agent config or ~/.local/bin")
+        return
+    critical = [b for b in broken
+                if os.path.basename(b[0]) in ("AGENTS.md", "CLAUDE.md")]
+    detail = "\n    ".join("%s -> %s" % (a, t) for a, t in broken)
+    if critical:
+        rep.add_hard(
+            "%d dangling symlink(s), including the global memory file" % len(broken),
+            "A broken link fails silently — the file is simply absent, so the global memory "
+            "file stops loading and sessions quietly lose their standing instructions.\n    "
+            + detail,
+            "Re-run the installer to repoint them (./install.sh --only memory,bin,claude).")
+    else:
+        rep.add_warn(
+            "%d dangling symlink(s)" % len(broken),
+            "These resolve to nothing, so whatever used them is silently missing.\n    " + detail,
+            "Re-run the installer, or remove the stale links.")
+
+
+def check_memory_files(rep):
+    targets = [
+        os.path.join(CLAUDE, "CLAUDE.md"),
+        os.path.join(CLAUDE, "AGENTS.md"),
+        "CLAUDE.md",
+        "AGENTS.md",
+    ]
+    found = False
+    for p in targets:
+        if not os.path.exists(p):
+            continue
+        found = True
+        try:
+            n = os.path.getsize(p)
+        except OSError:
+            continue
+        lines = 0
+        try:
+            with open(p) as fh:
+                lines = sum(1 for _ in fh)
+        except Exception:
+            pass
+        toks = int(n * TOKENS_PER_BYTE)
+        label = "%s (%d lines, ~%s tokens)" % (p, lines, "{:,}".format(toks))
+        is_global = p.startswith(CLAUDE)
+        if is_global and lines > 60:
+            rep.add_warn(
+                "global memory file is long: " + label,
+                "Global memory loads in every session in every project. Anything "
+                "conditionally relevant is a standing tax.",
+                "Move conditional sections into skills; keep the global file under ~30 lines.",
+            )
+        else:
+            rep.add_ok(label)
+    if not found:
+        rep.add_warn(
+            "no global memory file",
+            "Neither %s/CLAUDE.md nor AGENTS.md exists, so every session starts with no "
+            "standing instructions and repeats corrections you have already made." % CLAUDE,
+            "Create AGENTS.md and symlink CLAUDE.md -> AGENTS.md.",
+        )
+
+
+def check_single_slots(rep):
+    seen = {}
+    for path in settings_files():
+        cfg = read_json(path) or {}
+        for key in ("statusLine", "outputStyle", "model"):
+            if key in cfg:
+                seen.setdefault(key, []).append(os.path.basename(path))
+    for key, files in seen.items():
+        if len(files) > 1:
+            rep.add_warn(
+                "'%s' set in %d files" % (key, len(files)),
+                "Single-slot setting; the more specific file wins silently: "
+                + ", ".join(files),
+                "Define it in one place.",
+            )
+
+
+def check_duplicates(rep):
+    blob = ""
+    for path in settings_files():
+        try:
+            with open(path) as fh:
+                blob += fh.read().lower()
+        except Exception:
+            pass
+    for d in (os.path.join(CLAUDE, "skills"), os.path.join(HOME, ".agents", "skills")):
+        if os.path.isdir(d):
+            blob += " ".join(os.listdir(d)).lower()
+    for category, tools in DUPLICATE_CATEGORIES.items():
+        present = [t for t in tools if t in blob]
+        if len(present) > 1:
+            rep.add_warn(
+                "%d tools doing '%s': %s" % (len(present), category, ", ".join(present)),
+                "Same job, doubled cost, and they may fight over the same hooks or files.",
+                "Pick one.",
+            )
+
+
+def check_runtimes(rep):
+    import subprocess
+
+    def ver(cmd):
+        try:
+            return (
+                subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+                .decode()
+                .strip()
+                .splitlines()[0]
+            )
+        except Exception:
+            return None
+
+    node = ver(["node", "--version"])
+    py = ver(["python3", "--version"])
+    rep.facts["node"] = node
+    rep.facts["python3"] = py
+    if node:
+        try:
+            major = int(node.lstrip("v").split(".")[0])
+            if major < 20:
+                rep.add_warn(
+                    "node %s is older than most agent tooling requires" % node,
+                    "Several tools need >=20, some >=22.13.",
+                    "mise use -g node@24",
+                )
+            else:
+                rep.add_ok("node %s" % node)
+        except ValueError:
+            pass
+    if py:
+        try:
+            parts = py.split()[1].split(".")
+            if (int(parts[0]), int(parts[1])) < (3, 10):
+                rep.add_warn(
+                    "%s is older than most agent tooling requires" % py,
+                    "Several tools need >=3.10.",
+                    "mise use -g python@3.12",
+                )
+            else:
+                rep.add_ok(py)
+        except (ValueError, IndexError):
+            pass
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="agent-doctor")
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    ap.add_argument("--quiet", action="store_true", help="findings only")
+    args = ap.parse_args(argv)
+
+    if not os.path.isdir(CLAUDE):
+        sys.stderr.write("error: no Claude config dir at %s\n" % CLAUDE)
+        return 3
+
+    rep = Report()
+    events = collect_hooks(rep)
+    check_hooks(rep, events)
+    check_guard_bypass(rep, events)
+    check_guard_quality(rep, events)
+    check_skills(rep)
+    check_mcp_coverage(rep)
+    check_hook_scripts_exist(rep, events)
+    check_dangling_links(rep)
+    check_memory_files(rep)
+    check_single_slots(rep)
+    check_duplicates(rep)
+    check_runtimes(rep)
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "hardConflicts": rep.hard,
+                    "warnings": rep.warn,
+                    "ok": rep.ok,
+                    "facts": rep.facts,
+                    "verdict": "conflict"
+                    if rep.hard
+                    else ("warn" if rep.warn else "clean"),
+                },
+                indent=2,
+            )
+        )
+        return 2 if rep.hard else (1 if rep.warn else 0)
+
+    print("agent-doctor  %s" % CLAUDE)
+    print("")
+    for group, label in ((rep.hard, "CONFLICT"), (rep.warn, "WARN")):
+        for f in group:
+            print("[%s] %s" % (label, f["title"]))
+            print("    %s" % f["detail"])
+            print("    fix: %s" % f["fix"])
+            print("")
+    if not args.quiet:
+        for msg in rep.ok:
+            print("[ok] %s" % msg)
+        print("")
+    print(
+        "%d conflict(s), %d warning(s), %d ok"
+        % (len(rep.hard), len(rep.warn), len(rep.ok))
+    )
+    print("next: tokens --by model  |  agent-doctor --json")
+    return 2 if rep.hard else (1 if rep.warn else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

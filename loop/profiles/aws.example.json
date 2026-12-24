@@ -1,0 +1,17 @@
+{
+  "_comment": "AWS: staging account allowed, prod/other accounts blocked for writes (reads still allowed).",
+  "extra_prod": [
+    "--stage[=\\s]+\\S*([Pp]rod|[Gg]amma)",
+    "(cdk|sam|serverless)\\s+deploy[^\\n]*(111111111111|[Pp]rod)"
+  ],
+  "hard_prod": [
+    "\\b111111111111\\b",
+    "my-app-(data|assets)-111111111111-",
+    "--stage[=\\s]+\\S*([Pp]rod|[Gg]amma)"
+  ],
+  "sandbox_allow": [
+    "\\b222222222222\\b",
+    "my-app-(data|assets)-222222222222-[a-z0-9-]*(staging|dev)",
+    "--stage[=\\s]+\\S*(staging|dev)"
+  ]
+}

@@ -1,0 +1,48 @@
+# ---------------------------------------------------------------------------
+# agentic-workflow additions   (appended by agentic-workflow/install.sh)
+# Everything above this marker is your original config and is left untouched.
+# ---------------------------------------------------------------------------
+
+# --- Session persistence: restore the whole layout on attach ----------------
+# resurrect saves/restores panes, layouts and working dirs; continuum does it
+# automatically every 15 min and restores on tmux server start.
+set -g @plugin 'tmux-plugins/tpm'
+set -g @plugin 'tmux-plugins/tmux-resurrect'
+set -g @plugin 'tmux-plugins/tmux-continuum'
+set -g @resurrect-capture-pane-contents 'on'
+set -g @resurrect-strategy-nvim 'session'
+set -g @continuum-restore 'on'
+set -g @continuum-save-interval '15'
+
+# --- Agent-session visibility ----------------------------------------------
+# A window whose pane has unread output gets a marker, so you can tell at a
+# glance which agent is waiting on you. This is the cheap version of what
+# herdr does natively per-pane.
+set -g monitor-activity on
+set -g visual-activity off
+setw -g window-status-activity-style 'fg=colour215,bold'
+setw -g window-status-format '#I:#W#{?window_activity_flag,•,}'
+setw -g window-status-current-format '#[bold]#I:#W#{?window_zoomed_flag,  ,}'
+
+# Longer status-left so session names stay readable, and show the pane's cwd.
+set -g status-left-length 30
+set -g status-right-length 60
+set -g status-right '#[fg=colour245]#{b:pane_current_path} #[fg=colour250]%Y-%m-%d %H:%M'
+
+# --- Quality of life -------------------------------------------------------
+setw -g automatic-rename off        # keep names you set; agents churn titles
+set -g set-titles on
+set -g set-titles-string '#S:#W'
+set -g display-time 2000            # messages linger long enough to read
+set -g detach-on-destroy off        # closing a session drops to another, not out
+
+# Break a pane out to its own window / rejoin it - useful when one agent's
+# output needs the whole screen for a while.
+bind b break-pane -d
+bind B join-pane -h -s !
+
+# Quick worktree pool status in a popup (tmux 3.2+).
+bind w display-popup -E -w 80% -h 60% 'wt status; echo; read -k1 -s'
+
+# TPM must be the LAST line in the file.
+run '~/.tmux/plugins/tpm/tpm'

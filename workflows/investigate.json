@@ -1,0 +1,92 @@
+{
+  "name": "investigate",
+  "description": "Answer a question about a codebase or system. Research and report only - never edits code.",
+  "when": "A question, 'how does X work', 'why is Y slow', 'where is Z handled', triage, or root-cause hunting with no change expected yet.",
+  "writes_code": false,
+  "tiers": [
+    "T1",
+    "T2",
+    "T3"
+  ],
+  "default_tier": "T2",
+  "phases": [
+    {
+      "id": "frame",
+      "do": "Restate the question in one sentence and say what would count as an answer. If the question is ambiguous in a way that changes the search, ask now - once. If this is an incident or a production bug, follow the workspace's incident process (`{bin}/wf config` \u2192 `incident_process`): restore service first, then root-cause.",
+      "gate": false,
+      "est_min": {
+        "T1": 1,
+        "T2": 2,
+        "T3": 5
+      }
+    },
+    {
+      "id": "recall",
+      "do": "Search durable memory FIRST, before touching the code: the memory directory, $LEARNINGS_DIR, docs/, any AGENTS.md or CLAUDE.md, prior .review/ evidence and BASELINE entries. Report what was already known so you do not re-derive it. If the workspace has a codebase map (`{bin}/wf config` \u2192 `codebase_map`), read its failure-modes page for the affected service and run `impact` on the suspect code: it lists callers across services and the tests that cover them. The code wins over the map.",
+      "gate": false,
+      "est_min": {
+        "T1": 2,
+        "T2": 5,
+        "T3": 10
+      }
+    },
+    {
+      "id": "locate",
+      "do": "Find the code. Prefer a filtering read (rg -n, grep -n) over dumping files. Record file:line for every relevant site.",
+      "loop": {
+        "max_iterations": 4,
+        "until": "every question in `frame` has at least one cited file:line, or is explicitly marked unfound"
+      },
+      "gate": true,
+      "est_min": {
+        "T1": 5,
+        "T2": 15,
+        "T3": 40
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "trace",
+      "do": "Follow the actual control and data flow between the located sites. State the path, not just the endpoints. Where behavior depends on config or runtime state, say which and where it is set.",
+      "gate": false,
+      "est_min": {
+        "T1": 3,
+        "T2": 10,
+        "T3": 30
+      }
+    },
+    {
+      "id": "verify",
+      "do": "Prove the claims you are about to make. Run something, read the test that covers it, or check the log. Any claim you cannot verify gets marked UNVERIFIED - do not quietly drop it.",
+      "gate": true,
+      "est_min": {
+        "T1": 3,
+        "T2": 10,
+        "T3": 25
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "log",
+      "gate": true,
+      "do": "Record the findings so the next agent does not re-derive them. For work findings, first set `ACTIVITY_ROOT` to the `activity_root` that `{bin}/wf config` shows, so they land in the work repo, not the shared harness. `{bin}/activity log --kind note --scope <area> --summary \"<the answer>\" --why \"<what prompted the question>\" --how \"<where the answer lives: file:line>\" --ref <cited files>`. If the investigation corrected a wrong belief, that is a learning - run `retro`. Finish with `{bin}/activity views`. If the question belongs to a project, also write the answer into the project's home (`{bin}/wf config` \u2192 `projects_dir`/<project>/): a dated line in its log, and its README status if the answer changes it. If the answer is that code must change, say so and offer `implement` (it makes its own worktree in the code repo).",
+      "est_min": {
+        "T1": 2,
+        "T2": 3,
+        "T3": 5
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "report",
+      "do": "Answer the question. Lead with the answer. Cite file:line for every material claim. End with what you did NOT check.",
+      "gate": false,
+      "est_min": {
+        "T1": 2,
+        "T2": 5,
+        "T3": 10
+      }
+    }
+  ],
+  "on_exhausted": "Report what was found, name precisely what is still unknown, and stop. Do not guess to fill the gap."
+}

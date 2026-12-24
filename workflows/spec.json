@@ -1,0 +1,88 @@
+{
+  "name": "spec",
+  "description": "Turn a vague idea into a decided specification. Deep recall, then architectural options, then a reviewed decision.",
+  "when": "'design X', 'write a spec for Y', 'how should we build Z' - anything where the requirements are not pinned down yet. Run this BEFORE implement.",
+  "writes_code": false,
+  "tiers": [
+    "T1",
+    "T2",
+    "T3"
+  ],
+  "default_tier": "T2",
+  "phases": [
+    {
+      "id": "recall",
+      "do": "Deep dive every durable source before forming any opinion: memory directory, $LEARNINGS_DIR, docs/, AGENTS.md and project AGENTS.md, prior specs and .review/ evidence, BASELINE findings, and git history for prior attempts at this. Produce an explicit 'already known' list with citations. This phase is the point of the workflow - do not skim it.",
+      "loop": {
+        "max_iterations": 3,
+        "until": "no new relevant prior art found in a pass"
+      },
+      "gate": true,
+      "est_min": {
+        "T1": 5,
+        "T2": 15,
+        "T3": 30
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "constraints",
+      "do": "Write down the constraints that actually bind: existing interfaces you cannot break, data you cannot lose, platform limits, and anything the recall phase says was already tried and rejected. Mark each as HARD or SOFT.",
+      "gate": false,
+      "est_min": {
+        "T1": 5,
+        "T2": 10,
+        "T3": 20
+      }
+    },
+    {
+      "id": "architect",
+      "do": "Think structurally, not procedurally. Produce at least two genuinely viable approaches. For each: the shape of the design, what it makes easy, what it makes hard, blast radius, and how it fails. 'Option B: do it badly' is not an option. Then recommend a default and say why. As of 2026-11-03: Read `{bin}/../docs/CHANGE-CHECKS.md` -> Proportionate planning: scale the artifact, name early decision-makers and use a behavior truth table for layered controls. Preserve local formal-document requirements and the human decide gate.",
+      "loop": {
+        "max_iterations": 2,
+        "until": "every DECISION has >=2 real OPTIONs with stated tradeoffs and a recommended default"
+      },
+      "gate": true,
+      "est_min": {
+        "T1": 10,
+        "T2": 30,
+        "T3": 60
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "review_artifact",
+      "do": "Render the spec for human review with the plan-review skill: DECISION / OPTION / RISK / ASSUMPTION blocks, unknowns as unchecked items. Open it with lavish and poll for feedback.",
+      "gate": false,
+      "est_min": {
+        "T1": 5,
+        "T2": 10,
+        "T3": 15
+      }
+    },
+    {
+      "id": "decide",
+      "do": "HUMAN GATE. Address every comment, saying what you changed and what you rejected and why. Re-render. Repeat until no open decisions remain. Do NOT proceed to implementation from here - the human starts the next workflow.",
+      "human": true,
+      "gate": true,
+      "est_min": {
+        "T1": 5,
+        "T2": 15,
+        "T3": 30
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "log",
+      "gate": true,
+      "do": "Record the decision and the options that lost. `{bin}/activity log --kind decision --scope <area> --summary \"<what was decided>\" --why \"<the reason it beat the alternatives>\" --how \"<the shape of the design>\" --ref <spec path>`. Recording the rejected options matters as much as the chosen one - it is what stops the question being reopened. Finish with `{bin}/activity views`.",
+      "est_min": {
+        "T1": 2,
+        "T2": 5,
+        "T3": 5
+      },
+      "evidence": "any"
+    }
+  ],
+  "on_exhausted": "Present the options you have with the tradeoffs you found, name the unresolved question, and hand it to the human. A spec with an undecided core question is not done - say so rather than picking silently."
+}

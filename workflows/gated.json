@@ -1,0 +1,104 @@
+{
+  "name": "gated",
+  "description": "Hand off to the agent-loop harness: durable state, typed gates, sandbox deploy, human approval, prod guard.",
+  "when": "Multi-file change, touches schema/API/infra, needs a sandbox deploy, or must run unattended for hours. This workflow DELEGATES - it does not reimplement the gate stack.",
+  "writes_code": true,
+  "tiers": [
+    "T2",
+    "T3"
+  ],
+  "default_tier": "T3",
+  "delegates_to": "agent-loop",
+  "phases": [
+    {
+      "id": "isolate",
+      "do": "Work in a worktree of the repo the code lives in, wherever this session started. Find the repo in `{bin}/wf config --json` \u2192 `repos` (the plain listing only counts its fields). If it names its own `worktree` command, use that from inside the repo, as written (it lays the worktree out and preps it the way the repo needs; follow its `branch_names` rule): `cd <path> && <worktree command with your branch>`, and the worktree is at its `worktree_path` (or, when the branch already had a worktree, the path the command reports). Otherwise: `cd \"$(cd <path> && {bin}/wt <branch>)\"` (it tracks origin/<branch> when that exists, else branches off the freshly fetched default branch). Check the command's exit status and the path it reports; on failure stop, never build in the current tree. Each Bash call is a fresh shell, so `cd <worktree>` again in every call (or use `git -C <worktree>`). Pass with --evidence <the worktree path>: the gate checks it is a working tree of a configured repo, made the repo's way, not its own checkout. A change outside the code repos (workspace notes, harness files) passes with `--override \"<why>\"`. When the work is done, remove a worktree this run created the same way it was made (the repo's `prune` command, or `{bin}/wt release <worktree>`). If the command attached to a worktree that already existed (it says so, e.g. the user's own), leave that one in place.",
+      "gate": true,
+      "est_min": {
+        "T2": 3,
+        "T3": 3
+      },
+      "evidence": "worktree"
+    },
+    {
+      "id": "review_plan",
+      "do": "Before implementation, call `implementation_gate` ALONE: no concurrent writes or agents. Supply a compact summary, 1-3 steps, 1-3 risks, an estimate, and risk `ordinary` or `high`. Classify auth/permissions/data-loss/API/infra changes or T3 as high; uncertainty is high. The tool displays the review UI and RETURNS a receipt path. Only an ordinary local plan may auto-approve after a visible, untouched 15-second Pi countdown; high-risk plans require explicit approval. Pass with `{bin}/wf pass --evidence <receipt path>` only for `approved` or `timeout_approved`. Feedback requires revision and a fresh review; wait, cancel and abort do not authorize implementation. Outside Pi (or when the tool/UI is unavailable), show the compact summary, steps, risks and estimate, ask for explicit approval, and save a manual JSON receipt with the exact user approval quote; never use sleep-based auto-approval. Receipts use version=1, a fresh UUID gate_id, and the run_id, workflow and absolute state_path from `{bin}/wf next --json`; include summary, steps, risks, estimate, source (`manual` for the fallback), decision (`approved` for manual approval), risk, displayed/interacted booleans, presented_at/resolved_at ISO timestamps and elapsed_ms; manual receipts also include approval_quote. This is advisory provenance, not cryptographic proof. Existing explicit human overrides remain available and auditable; separate production, publishing and deletion approvals are unchanged.",
+      "gate": true,
+      "evidence": "plan-review",
+      "est_min": {
+        "T2": 1,
+        "T3": 2
+      }
+    },
+    {
+      "id": "handoff",
+      "do": "Use this harness's loop/ engine, wired to the workspace by `{bin}/wf config` \u2192 `loop`: `export HARNESS_HOME=<harness>/loop HARNESS_RUNS=<loop.runs> HARNESS_PROFILE=<loop.profile>`, then read the build map and the oracle (`loop.build_map`, `loop.oracle`) before writing the spec. `harness init --spec <file>` and follow the harness-run skill. From here the loop owns phase state, gates and the human gate; `{bin}/wf` steps aside. The loop builds in the worktree from the isolate step: give it that path, and never let it edit the repo's own checkout.",
+      "gate": false,
+      "est_min": {
+        "T2": 15,
+        "T3": 20
+      }
+    },
+    {
+      "id": "loop_run",
+      "do": "Drive the loop with the harness-run skill until it stops at await_human or a terminal state. Pass with --evidence set to the `harness gates` output.",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T2": 150,
+        "T3": 300
+      }
+    },
+    {
+      "id": "audit",
+      "tiers": ["T3"],
+      "do": "Process audit before the human approves (high-risk work only). Collect `{bin}/wf audit` (this run's record) and the loop engine's own record (`harness state --json` and the run's verdicts). Dispatch ONE fresh `review-process` agent (read-only) with both, the task, the diff, the worktree path and the test command: it reruns the tests and checks that each recorded verdict and piece of evidence is true and in scope. Save its JSON as the findings file. True and fixable findings: fix them in the worktree and rerun the loop gates the finding touches (`harness record`, per the harness-run skill; `harness gates` must be green again), then dispatch a NEW auditor and record it with `{bin}/wf iterate --evidence <its findings>`. Anything that cannot be fixed after the fact is status `escalated`, and every escalated finding goes into the confirm report so the human sees it before approving. Never mark a finding `fixed` yourself: a fix counts when the next fresh audit no longer reports it.",
+      "gate": true,
+      "evidence": "findings-clean",
+      "fresh_context": true,
+      "est_min": {
+        "T3": 10
+      },
+      "loop": {
+        "max_iterations": {
+          "T3": 2
+        },
+        "until": "a fresh `review-process` audit returns zero findings above `low`"
+      }
+    },
+    {
+      "id": "log",
+      "do": "Record this work so a future agent can reconstruct it. `{bin}/activity log --kind change --scope <path> --summary \"...\" --why \"...\" --how \"...\" --verify \"<suite result>\" --ref <sha>` for every change, one entry per distinct change - not one entry for the whole session. The `why` is mandatory: a change entry without it cannot catch anyone up later, and the fidelity probe will flag it. If anything was learned, run the `retro` workflow rather than burying the lesson in a commit message. Finish with `{bin}/activity views`. Also bring the project's home up to date (`{bin}/wf config` \u2192 `projects_dir`/<project>/): a dated log line, and status and links in its README. For work changes, set `ACTIVITY_ROOT` to the `activity_root` that `{bin}/wf config` shows first.",
+      "gate": true,
+      "est_min": {
+        "T2": 5,
+        "T3": 5
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "final_verify",
+      "tiers": [
+        "T2",
+        "T3"
+      ],
+      "do": "As of 2026-11-05: final-state verification AFTER all implementation and review fixes, before handoff. Read `{bin}/../docs/FINAL-VERIFICATION.md`. Run `{bin}/wf final-verify --repo <absolute worktree> --base <change-base commit> --describe` to enumerate required rule sources, including committed changes. Put the resolved base commit in the manifest as base. Read those sources fully and write an external JSON manifest: five checks (syntax, format, lint, types, tests), each an argv list and optional timeout_seconds or status na with a reason; rules covering repository, team, preferences and learnings, with source, rule, pass/na and concrete evidence/reason. Reconcile the final diff against applicable team rules and the user's dated preferences, ingrained learnings, prior review knowledge and misses. Do not substitute a generic best-practices judgment. Run `{bin}/wf final-verify --repo <worktree> --manifest <manifest.json> --output <new directory outside worktree>`, then pass with its receipt.json. Commands must be check-only; failures or edits during verification block. Fixes rerun checks and affected review coverage within the existing two-pass limit; if that budget is exhausted, ask rather than add a review loop. Passing evidence binds source content and rule files; later wf passes recheck freshness and return stale runs here. Any exception requires explicit human acceptance through the existing auditable override, and must be disclosed with skipped/failed checks in the handoff. Never invent an approval. This verifies local implementation only; publishing/production approvals and the loop engine's own gates remain separate. Old frozen runs are not retrofitted.",
+      "gate": true,
+      "evidence": "final-verification",
+      "est_min": {
+        "T2": 5,
+        "T3": 10
+      }
+    },
+    {
+      "id": "confirm",
+      "do": "Report the run id and the current phase from `harness state --json`, and remind the human that only they run `harness approve`.",
+      "gate": false,
+      "est_min": {
+        "T2": 2,
+        "T3": 2
+      }
+    }
+  ],
+  "on_exhausted": "Not applicable - agent-loop owns termination via its own budget and no-progress guard."
+}

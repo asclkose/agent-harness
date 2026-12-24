@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# brief - the whole agent harness in one small, live screen.
+#
+# Why it exists: a fresh agent used to need ~15 tool calls and ~84 KB of docs to learn what the
+# harness is. This prints the map, the tools, the workflows, the sibling projects and their
+# rules, and the latest log entries from the files themselves, so it cannot drift from them.
+#
+#   brief            compact briefing (budget: under 6 KB, enforced by tests)
+#   brief --json     same facts, machine-readable
+#
+# Exit: 0 always. Reads only; never writes.
+set -uo pipefail
+
+SELF="$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
+R="$(cd "$(dirname "$SELF")/.." && pwd)"
+# From a worktree slot, describe the main clone: that is where the workspace really lives.
+CG="$(git -C "$R" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+[[ -n "$CG" && -d "$(dirname "$CG")/bin" ]] && R="$(dirname "$CG")"
+WS="${BRIEF_WORKSPACE:-$(cd "$R/.." && pwd)}"
+
+python3 - "$R" "$WS" "${1:-}" <<'PY'
+import glob, json, os, sys
+R, WS, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+
+tools = sorted(os.path.basename(p) for p in glob.glob(R + "/bin/*") if os.access(p, os.X_OK) and os.path.isfile(p) and not p.endswith(".md"))
+wfs = sorted(os.path.basename(p)[:-5] for p in glob.glob(R + "/workflows/*.json"))
+
+projects = []
+for d in sorted(glob.glob(WS + "/*/")):
+    name = os.path.basename(d.rstrip("/\\"))
+    if os.path.realpath(d.rstrip("/\\")) == os.path.realpath(R) or os.path.exists(d + "bin/brief") or name == "OUTDATED":
+        continue
+    rules = [p for p in (".agents/AGENTS.md", "AGENTS.md", "*/.agents/AGENTS.md", "*/AGENTS.md")
+             for p in glob.glob(d + p)][:1]
+    logs = glob.glob(d + "activity/log.jsonl") + glob.glob(d + "ACTIVITY_LOG.md") + glob.glob(d + "*/activity/log.md")
+    projects.append({"name": name,
+                     "rules": os.path.relpath(rules[0], WS).replace(os.sep, "/") if rules else "",
+                     "log": os.path.relpath(logs[0], WS).replace(os.sep, "/") if logs else ""})
+
+recent = []
+try:
+    rows = [json.loads(l) for l in open(R + "/activity/log.jsonl") if l.strip()]
+    for e in rows[-5:]:
+        recent.append(f'{e.get("id","")} {e.get("ts","")[:10]} {e.get("kind","")}: {e.get("summary","")[:80]}')
+except (OSError, ValueError):
+    pass
+
+# A stuck branch-sync (bin/branch-sync) means main has stopped getting this branch's changes: say so
+# in every session until it is resolved, instead of letting main drift silently.
+sync_conflict = sync_blocked = None
+try:
+    import subprocess
+    common = subprocess.run(["git", "-C", R, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout.decode().strip()
+    for name in ("CONFLICT", "BLOCKED"):   # BLOCKED: a copy refused for private text
+        try:
+            with open(os.path.join(common, "branch-sync", name)) as f:
+                rec = json.load(f)
+        except ValueError:
+            rec = {"commit": "?", "subject": "(unreadable record)"}
+        except OSError:
+            continue
+        if name == "CONFLICT":
+            sync_conflict = rec
+        else:
+            sync_blocked = rec
+except Exception:
+    pass
+
+data = {"root": R, "workspace": WS, "tools": tools, "workflows": wfs,
+        "projects": projects, "recent": recent, "branch_sync_conflict": sync_conflict,
+        "branch_sync_blocked": sync_blocked}
+if mode == "--json":
+    print(json.dumps(data, indent=1)); sys.exit(0)
+
+o = []
+o.append("## Agent harness briefing (bin/brief - live, read from the files)")
+if isinstance(sync_conflict, dict):
+    o.append("**branch-sync is stuck:** copying %s (%s) to main hit a conflict, so main is not getting new "
+             "changes. Tell the user; `bin/branch-sync --status` explains the fix."
+             % (str(sync_conflict.get("commit", "?"))[:12], str(sync_conflict.get("subject", ""))[:80]))
+if isinstance(sync_blocked, dict):
+    o.append("**branch-sync is blocked:** %s (%s) adds private text, so it and everything after it stay off "
+             "main. Tell the user; `bin/branch-sync --status` shows what to remove."
+             % (str(sync_blocked.get("commit", "?"))[:12], str(sync_blocked.get("subject", ""))[:80]))
+o.append(f"Harness: {R}  |  Workspace: {WS}")
+o.append("Purpose: shared working style, general knowledge, workflows and tooling; rules: claude/AGENTS.md.")
+o.append("Shared memory: activity/global/ here. Work-specific memory stays in workcontext/.")
+o.append("")
+o.append("### Do this, in order")
+o.append("1. Pick a workflow BEFORE researching/editing and say which; follow a `[workflow-router]` block if one appears.")
+o.append("   question->investigate | design->spec | build/fix->implement | tiny->implement-fast | others' PR->pr-review | project->project-plan")
+o.append("   Size it (`wf tier`), judge your time range from `wf past <wf> --tier T --like <task words>`, tell the user tier + range, then `wf start <wf> --tier T --estimate 20-45m`. Gates need --evidence.")
+o.append("2. Read the project's own rules (list below) - they override defaults for that folder.")
+o.append("3. After each change: `activity log --kind change --scope S --summary S --why W --how H`, then `activity views`.")
+o.append("4. Reproduce before fixing; verify before asserting; mark unverified claims UNVERIFIED.")
+o.append("5. Long explanations: render (`npx -y lavish-axi playbook`), conclusion first. Deep-dive lessons go in numbered .md files.")
+o.append("")
+o.append("### Map (R = harness root)")
+o.append("bin/ CLIs | workflows/ *.json | activity/ log.jsonl + learnings/ | claude/ AGENTS.md, hooks/, skills/")
+docs = " ".join(f"{os.path.basename(f)[:-3]}({os.path.getsize(f)//1024}K)" for f in sorted(glob.glob(R + "/docs/*.md")) if not f.endswith("ACTIVITY.md"))
+o.append(f"docs/ {docs} - read only the section you need | loop/ gated engine | tests/ run_tests.sh")
+o.append("")
+o.append("### Tools: " + " ".join(tools))
+o.append("  activity catchup|search|log|learn|views  wf list|start|next|pass|iterate|fail  wt <branch> (worktree)  tokens  agent-doctor")
+o.append("### Workflows: " + " ".join(wfs))
+o.append("")
+o.append("### Projects in this workspace (rules file | activity log)")
+for p in projects[:12]:
+    o.append(f'- {p["name"]}: {p["rules"] or "no rules file"} | {p["log"] or "no log"}')
+o.append("")
+o.append("### Latest activity")
+o.extend("- " + r for r in recent) if recent else o.append("- (none)")
+o.append("")
+o.append("Deeper: `activity catchup --full` | `activity search <q>` | `wf show <name>` | `bash tests/run_tests.sh`")
+text = "\n".join(o)
+if len(text) > 5900:  # hard ceiling: the budget is enforced here, not just tested
+    text = text[:5850].rsplit("\n", 1)[0] + "\n... (truncated; run `brief --json` for all)"
+print(text)
+PY
+exit 0

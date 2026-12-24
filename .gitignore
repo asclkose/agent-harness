@@ -1,0 +1,9 @@
+*.html
+.lavish/
+*.pyc
+__pycache__/
+.review/
+tests/eval/fixtures/
+.wf/
+research/HARNESS-DESIGN.md
+.cache/

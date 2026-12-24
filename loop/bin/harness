@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""
+harness — deterministic state machine for the Agentic Dev Harness.
+
+The loop's judgment lives in Claude Code skills/agents; this CLI owns the
+*durable, deterministic* state so the loop survives context compaction and
+resumes across sessions. All state is on disk under $HARNESS_HOME/runs/<id>/:
+
+    spec.md         the task specification (source of truth)
+    state.json      current phase / status / gate verdicts / budget
+    status.jsonl    append-only event log (one line per node completion)
+    plan.md         the agent's working plan (free-form)
+    result.md       what the executor produced (diff summary + evidence)  [for the reviewer]
+    review.md       the reviewer's GO/NO-GO + findings
+    evidence/       raw evidence artifacts (query outputs, run logs)
+
+Stdlib only. No third-party deps.
+"""
+from __future__ import annotations  # allow `str | None` etc. on Python 3.7–3.9
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ----------------------------------------------------------------------------- paths
+def harness_home() -> Path:
+    env = os.environ.get("HARNESS_HOME")
+    if env:
+        return Path(env).expanduser().resolve()
+    # bin/harness -> parent of bin is the home
+    return Path(__file__).resolve().parent.parent
+
+HOME = harness_home()
+# Runs (state + evidence) may live outside the engine, e.g. in the workspace that owns the work.
+RUNS = Path(os.environ["HARNESS_RUNS"]).expanduser().resolve() if os.environ.get("HARNESS_RUNS") \
+    else HOME / "runs"
+ACTIVE_PTR = RUNS / "ACTIVE"
+
+# ----------------------------------------------------------------------------- state machine
+# Ordered phases. GATE_PHASES require a recorded PASS verdict to advance.
+ORDER = [
+    "classify",       # understand + classify the task
+    "trace_locate",   # find where the change lives, reconstruct wiring
+    "draft",          # make the change (small, reversible)
+    "sandbox_deploy", # deploy to staging/sandbox (never prod)
+    "sandbox_test",   # run it green in sandbox
+    "review",         # GATE: read-only reviewer GO/NO-GO
+    "dq",             # GATE: data-quality / verification oracle (SQL assertions)
+    "science",        # GATE: accuracy / parity vs a baseline (no-op-able)
+    "await_human",    # HUMAN GATE: approval required before anything ships
+    "ship",             # run the ship step (only after approval)
+    "done",           # terminal
+]
+GATE_PHASES = {"review", "dq", "science"}
+TERMINAL_STATUSES = {"done", "failed", "exhausted", "blocked"}
+
+# Human-readable next-action guidance per phase. Kept terse and imperative.
+NEXT_ACTION = {
+    "classify":       "Classify the task from spec.md (bug / migration / feature / investigation) and its blast radius. Write findings to plan.md, then: `harness advance --to trace_locate`.",
+    "trace_locate":   "Trace where the change lives and how the pipeline is wired (fan-out read-only subagents allowed). Record grounded facts in plan.md, then: `harness advance --to draft`.",
+    "draft":          "Make the smallest reversible change that satisfies the spec. Write a diff summary + intended evidence to result.md, then: `harness advance --to sandbox_deploy`.",
+    "sandbox_deploy": "Deploy to the ALPHA/SANDBOX stage only (never prod). On success: `harness advance --to sandbox_test`.",
+    "sandbox_test":   "Run the job/tests green in sandbox. Capture output to evidence/, then: `harness advance --to review`.",
+    "review":         "Dispatch the `harness-reviewer` subagent (read-only) on result.md + the diff. It writes review.md and returns a verdict. Then: `harness record --gate review --verdict <PASS|FAIL:fixable|FAIL:escalate> --evidence review.md`.",
+    "dq":             "Run the DQ / verification oracle (the `harness-dq` skill / `harness-dq-verifier` subagent): the deterministic SQL assertions for this task. Then: `harness record --gate dq --verdict <...> --evidence evidence/dq.json`.",
+    "science":        "Run accuracy/parity vs baseline if applicable (else PASS as no-op with a note). Then: `harness record --gate science --verdict <...> --evidence evidence/parity.md`.",
+    "await_human":    "PAUSE. Human approval is required before shipping or any prod-facing action. Write a crisp approval summary (spec, diff, all gate evidence, residual risks) to result.md and STOP. A human runs `harness approve` (or `harness reject --reason ...`).",
+    "ship":             "Approval recorded. Run the ship step now (open the PR / merge) — and only now. Then: `harness finish --status done`.",
+    "done":           "Run complete.",
+}
+
+# ----------------------------------------------------------------------------- helpers
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def run_dir(run_id: str) -> Path:
+    return RUNS / run_id
+
+def state_path(run_id: str) -> Path:
+    return run_dir(run_id) / "state.json"
+
+def log_path(run_id: str) -> Path:
+    return run_dir(run_id) / "status.jsonl"
+
+def read_state(run_id: str) -> dict:
+    p = state_path(run_id)
+    if not p.exists():
+        die(f"no such run '{run_id}' (missing {p})")
+    return json.loads(p.read_text())
+
+def write_state(st: dict) -> None:
+    st["updated_at"] = now_iso()
+    p = state_path(st["run_id"])
+    # atomic, and safe with several writers: each writes its own temp file, then renames it
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".state.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(st, indent=2) + "\n")
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def append_log(run_id: str, event: dict) -> None:
+    event = {"ts": now_iso(), **event}
+    with log_path(run_id).open("a") as f:
+        f.write(json.dumps(event) + "\n")
+
+def get_active() -> str | None:
+    if ACTIVE_PTR.exists():
+        v = ACTIVE_PTR.read_text().strip()
+        return v or None
+    return None
+
+def resolve_id(arg_id: str | None) -> str:
+    rid = arg_id or get_active()
+    if not rid:
+        die("no run id given and no ACTIVE run set (use --id or `harness init`)")
+    return rid
+
+def die(msg: str, code: int = 2) -> None:
+    print(f"harness: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+def next_phase(phase: str) -> str:
+    i = ORDER.index(phase)
+    return ORDER[min(i + 1, len(ORDER) - 1)]
+
+# ----------------------------------------------------------------------------- commands
+def cmd_init(a) -> None:
+    RUNS.mkdir(parents=True, exist_ok=True)
+    rid = a.id or datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    d = run_dir(rid)
+    if d.exists():
+        die(f"run '{rid}' already exists")
+    (d / "evidence").mkdir(parents=True)
+    # seed the spec
+    spec_dst = d / "spec.md"
+    if a.spec:
+        src = Path(a.spec).expanduser()
+        if not src.exists():
+            die(f"spec file not found: {src}")
+        spec_dst.write_text(src.read_text())
+    else:
+        spec_dst.write_text(f"# Task spec\n\n{a.title or '(describe the task here)'}\n")
+    for name in ("plan.md", "result.md", "review.md"):
+        (d / name).write_text("")
+    st = {
+        "run_id": rid,
+        "title": a.title or rid,
+        "spec_path": str(spec_dst),
+        "phase": "classify",
+        "status": "active",
+        "iterations": 0,
+        "max_iterations": a.max_iters,
+        "attempts": {},
+        "max_attempts": a.max_attempts,
+        "gates": {},
+        # The Claude Code session that drives this run. Workspace-wide hooks (the Stop gate,
+        # the active-run guard) act only on this session, never on unrelated ones.
+        "owner_session": os.environ.get("CLAUDE_CODE_SESSION_ID") or None,
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+    }
+    write_state(st)
+    append_log(rid, {"event": "init", "phase": "classify", "title": st["title"],
+                     "owner_session": st["owner_session"]})
+    ACTIVE_PTR.write_text(rid + "\n")
+    print(f"initialized run {rid}")
+    print(f"  dir:    {d}")
+    print(f"  active: yes")
+    print(f"  budget: {a.max_iters} iterations, {a.max_attempts} fix attempts/gate")
+    print("\nnext:")
+    print("  " + NEXT_ACTION["classify"])
+
+def cmd_state(a) -> None:
+    st = read_state(resolve_id(a.id))
+    if a.json:
+        print(json.dumps(st, indent=2))
+        return
+    print(f"run       {st['run_id']}   ({st['title']})")
+    print(f"status    {st['status']}")
+    print(f"phase     {st['phase']}")
+    print(f"iters     {st['iterations']} / {st['max_iterations']}")
+    gates = st.get("gates", {})
+    print(f"gates     {gates or '(none recorded)'}")
+    if st.get("attempts"):
+        print(f"attempts  {st['attempts']}")
+
+def cmd_next(a) -> None:
+    st = read_state(resolve_id(a.id))
+    status, phase = st["status"], st["phase"]
+    if status in TERMINAL_STATUSES:
+        print(f"[{status}] Run is terminal ({status}). Nothing to do.")
+        return
+    if status == "awaiting_human":
+        print("[awaiting_human] " + NEXT_ACTION["await_human"])
+        return
+    if st["iterations"] >= st["max_iterations"]:
+        print(f"[budget] Iteration budget exhausted ({st['iterations']}/{st['max_iterations']}). "
+              f"Run `harness finish --status exhausted` and escalate to a human.")
+        return
+    print(f"[{phase}] " + NEXT_ACTION.get(phase, "(no guidance for this phase)"))
+
+def _bump_iter(st: dict) -> None:
+    st["iterations"] = int(st.get("iterations", 0)) + 1
+
+def require_owner(st) -> None:
+    """Workspace hooks guard only the session that owns the run. A different Claude Code
+    session driving it would run unguarded, so it must `harness claim` the run first. A human
+    at a plain terminal (no session id) is not restricted."""
+    me = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    owner = st.get("owner_session")
+    if me and owner != me:
+        die(f"run '{st['run_id']}' is owned by another session; run `harness claim` in this "
+            f"session first, so the guard and stop gate follow you")
+
+
+def cmd_claim(a) -> None:
+    st = read_state(resolve_id(a.id))
+    me = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not me:
+        die("no CLAUDE_CODE_SESSION_ID: claim from inside the Claude Code session that will drive the run")
+    prev = st.get("owner_session")
+    st["owner_session"] = me
+    write_state(st)
+    append_log(st["run_id"], {"event": "claim", "from": prev, "to": me})
+    print(f"run {st['run_id']} now owned by this session (was {prev or 'nobody'})")
+
+
+def cmd_advance(a) -> None:
+    st = read_state(resolve_id(a.id))
+    require_owner(st)
+    if st["status"] not in ("active",):
+        die(f"cannot advance: run status is '{st['status']}'")
+    cur = st["phase"]
+    if cur in GATE_PHASES:
+        die(f"you are at gate '{cur}'; record it with "
+            f"`harness record --gate {cur} --verdict ...` (advance won't skip a gate)")
+    target = a.to
+    if target not in ORDER:
+        die(f"unknown phase '{target}' (valid: {', '.join(ORDER)})")
+    if target in ("ship", "done"):
+        die(f"'{target}' is not reachable via advance (ship <- `approve`, done <- `finish`)")
+    # advance may only step to the immediate next phase, or bounce back to draft for rework
+    allowed = {next_phase(cur), "draft"}
+    if target not in allowed:
+        die(f"from '{cur}' you can only advance to '{next_phase(cur)}' (or '--to draft' for rework)")
+    prev = cur
+    st["phase"] = target
+    _bump_iter(st)
+    write_state(st)
+    append_log(st["run_id"], {"event": "advance", "from": prev, "to": target,
+                              "iteration": st["iterations"], "note": a.note or ""})
+    print(f"advanced {prev} -> {target}  (iter {st['iterations']}/{st['max_iterations']})")
+    cmd_next(argparse.Namespace(id=st["run_id"]))
+
+def cmd_record(a) -> None:
+    st = read_state(resolve_id(a.id))
+    require_owner(st)
+    if st["status"] not in ("active",):
+        die(f"cannot record gate: run status is '{st['status']}'")
+    cur = st["phase"]
+    gate = a.gate
+    if cur not in GATE_PHASES:
+        die(f"not at a gate (phase='{cur}'); advance to a gate phase "
+            f"({', '.join(sorted(GATE_PHASES))}) before recording")
+    if gate != cur:
+        die(f"you are at gate '{cur}', not '{gate}'; record the gate you're at")
+    verdict = a.verdict
+    valid_v = {"PASS", "FAIL:fixable", "FAIL:escalate", "PARTIAL"}
+    if verdict not in valid_v:
+        die(f"invalid verdict '{verdict}' (valid: {', '.join(sorted(valid_v))})")
+    st.setdefault("gates", {})[gate] = verdict
+    _bump_iter(st)
+    append_log(st["run_id"], {"event": "gate", "gate": gate, "verdict": verdict,
+                              "phase": st["phase"], "iteration": st["iterations"],
+                              "evidence": a.evidence or "", "note": a.note or ""})
+    if verdict == "PASS":
+        st["phase"] = next_phase(gate)
+        if st["phase"] == "await_human":
+            st["status"] = "awaiting_human"
+        write_state(st)
+        tail = "  (awaiting human approval)" if st["status"] == "awaiting_human" else ""
+        print(f"gate {gate}: PASS  ->  phase now '{st['phase']}'{tail}")
+    elif verdict == "PARTIAL":
+        write_state(st)
+        print(f"gate {gate}: PARTIAL (recorded; stays at gate — a human must accept it or "
+              f"you must re-run for a clean PASS/FAIL)")
+    elif verdict == "FAIL:fixable":
+        att = st.setdefault("attempts", {})
+        att[gate] = int(att.get(gate, 0)) + 1
+        if att[gate] > st["max_attempts"]:
+            st["status"] = "awaiting_human"
+            st["phase"] = "await_human"
+            write_state(st)
+            print(f"gate {gate}: FAIL:fixable — exceeded {st['max_attempts']} attempts -> "
+                  f"escalating (awaiting_human)")
+        else:
+            st["phase"] = "draft"
+            write_state(st)
+            print(f"gate {gate}: FAIL:fixable (attempt {att[gate]}/{st['max_attempts']}) -> back to 'draft'")
+    elif verdict == "FAIL:escalate":
+        st["status"] = "awaiting_human"
+        st["phase"] = "await_human"
+        write_state(st)
+        print(f"gate {gate}: FAIL:escalate -> STOP (awaiting_human)")
+    cmd_next(argparse.Namespace(id=st["run_id"]))
+
+def cmd_approve(a) -> None:
+    """HUMAN GATE. Only a human should run this."""
+    st = read_state(resolve_id(a.id))
+    if st["phase"] != "await_human" and st["status"] != "awaiting_human":
+        die(f"nothing to approve: phase='{st['phase']}', status='{st['status']}'")
+    st["status"] = "active"
+    st["phase"] = "ship"
+    write_state(st)
+    append_log(st["run_id"], {"event": "human_approval", "by": os.environ.get("USER", "?"),
+                              "note": a.note or ""})
+    print("APPROVED by human. phase -> 'ship'.")
+    cmd_next(argparse.Namespace(id=st["run_id"]))
+
+def cmd_reject(a) -> None:
+    st = read_state(resolve_id(a.id))
+    st["status"] = "active"
+    st["phase"] = "draft"
+    write_state(st)
+    append_log(st["run_id"], {"event": "human_reject", "by": os.environ.get("USER", "?"),
+                              "reason": a.reason or ""})
+    print(f"REJECTED by human -> back to 'draft'. reason: {a.reason or '(none)'}")
+
+def cmd_finish(a) -> None:
+    st = read_state(resolve_id(a.id))
+    require_owner(st)
+    if a.status not in TERMINAL_STATUSES:
+        die(f"invalid terminal status '{a.status}' (valid: {', '.join(sorted(TERMINAL_STATUSES))})")
+    st["status"] = a.status
+    st["phase"] = "done" if a.status == "done" else st["phase"]
+    write_state(st)
+    append_log(st["run_id"], {"event": "finish", "status": a.status, "note": a.note or ""})
+    print(f"run {st['run_id']} finished: {a.status}")
+
+def cmd_status(a) -> None:
+    rid = resolve_id(a.id)
+    p = log_path(rid)
+    if not p.exists():
+        print("(no events yet)")
+        return
+    print(p.read_text(), end="")
+
+def cmd_gates(a) -> None:
+    st = read_state(resolve_id(a.id))
+    gates = st.get("gates", {})
+    required = ["review", "dq", "science"]
+    all_green = all(gates.get(g) == "PASS" for g in required)
+    for g in required:
+        print(f"  {g:10s} {gates.get(g, '(not run)')}")
+    print(f"all required gates green: {all_green}")
+    sys.exit(0 if all_green else 1)
+
+def cmd_active(a) -> None:
+    rid = get_active()
+    print(rid or "(none)")
+
+def cmd_set_active(a) -> None:
+    if not run_dir(a.run_id).exists():
+        die(f"no such run '{a.run_id}'")
+    ACTIVE_PTR.write_text(a.run_id + "\n")
+    print(f"active run set to {a.run_id}")
+
+def cmd_list(a) -> None:
+    if not RUNS.exists():
+        print("(no runs)")
+        return
+    active = get_active()
+    for d in sorted(RUNS.iterdir()):
+        if not d.is_dir():
+            continue
+        sp = d / "state.json"
+        if not sp.exists():
+            continue
+        st = json.loads(sp.read_text())
+        mark = "*" if st["run_id"] == active else " "
+        print(f"{mark} {st['run_id']:24s} {st['status']:14s} {st['phase']:14s} "
+              f"iters {st['iterations']}/{st['max_iterations']}  {st['title']}")
+
+def cmd_rebuild(a) -> None:
+    """Resilience: reconstruct state.json from the append-only log, and PERSIST it.
+
+    The whole compaction-proof claim rests on this: if state.json is lost, the log is the
+    source of truth and a rebuild must leave the run usable again. Printing the
+    reconstruction without writing it back would leave every later command failing with
+    "no such run". Use --print-only to inspect without writing.
+    """
+    rid = resolve_id(a.id)
+    p = log_path(rid)
+    if not p.exists():
+        die("no status.jsonl to rebuild from")
+    phase, status, iters, gates = "classify", "active", 0, {}
+    title, owner = rid, None
+    for line in p.read_text().splitlines():
+        if not line.strip():
+            continue
+        e = json.loads(line)
+        ev = e.get("event")
+        if ev == "init":
+            title = e.get("title", title)
+            owner = e.get("owner_session", owner)
+        elif ev == "claim":
+            owner = e.get("to", owner)
+        elif ev == "advance":
+            phase = e.get("to", phase); iters = e.get("iteration", iters + 1)
+        elif ev == "gate":
+            gates[e["gate"]] = e["verdict"]; iters = e.get("iteration", iters + 1)
+            if e["verdict"] == "PASS" and e["gate"] == phase:
+                phase = next_phase(phase)
+        elif ev == "human_approval":
+            status, phase = "active", "ship"
+        elif ev == "finish":
+            status = e.get("status", status)
+
+    rebuilt = {"run_id": rid, "phase": phase, "status": status,
+               "iterations": iters, "gates": gates}
+    if getattr(a, "print_only", False):
+        print(json.dumps(rebuilt, indent=2))
+        return
+
+    # Preserve fields the log does not carry; fall back to sane defaults on total loss.
+    d = run_dir(rid)
+    spec = d / "spec.md"
+    prior = {}
+    sp = state_path(rid)
+    if sp.exists():
+        try:
+            prior = json.loads(sp.read_text())
+        except Exception:
+            prior = {}
+    st = {
+        "run_id": rid,
+        "title": prior.get("title", title),
+        "spec_path": prior.get("spec_path", str(spec)),
+        "phase": phase,
+        "status": status,
+        "iterations": iters,
+        "max_iterations": prior.get("max_iterations", 60),
+        "attempts": prior.get("attempts", {}),
+        "max_attempts": prior.get("max_attempts", 3),
+        "gates": gates,
+        "owner_session": prior.get("owner_session", owner),
+        "created_at": prior.get("created_at", now_iso()),
+        "updated_at": now_iso(),
+        "rebuilt_at": now_iso(),
+    }
+    write_state(st)
+    append_log(rid, {"event": "rebuild", "phase": phase, "status": status,
+                     "iteration": iters, "note": "state.json reconstructed from log"})
+    print(json.dumps(rebuilt, indent=2))
+    print(f"rebuilt and wrote {sp}", file=sys.stderr)
+
+# ----------------------------------------------------------------------------- argparse
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="harness", description="Agentic Dev Harness state machine")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="start a new run from a spec")
+    s.add_argument("--spec", help="path to a spec markdown file (seeds spec.md)")
+    s.add_argument("--title", help="short run title")
+    s.add_argument("--id", help="explicit run id (default: timestamp-uuid)")
+    s.add_argument("--max-iters", dest="max_iters", type=int, default=60)
+    s.add_argument("--max-attempts", dest="max_attempts", type=int, default=3)
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("state", help="show current state")
+    s.add_argument("--id"); s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_state)
+
+    s = sub.add_parser("next", help="print the next recommended action")
+    s.add_argument("--id"); s.set_defaults(fn=cmd_next)
+
+    s = sub.add_parser("advance", help="advance to a non-gate phase")
+    s.add_argument("--to", required=True); s.add_argument("--id"); s.add_argument("--note")
+    s.set_defaults(fn=cmd_advance)
+
+    s = sub.add_parser("record", help="record a gate verdict")
+    s.add_argument("--gate", required=True)
+    s.add_argument("--verdict", required=True)
+    s.add_argument("--evidence"); s.add_argument("--note"); s.add_argument("--id")
+    s.set_defaults(fn=cmd_record)
+
+    s = sub.add_parser("approve", help="HUMAN GATE: approve the run to proceed to ship")
+    s.add_argument("--id"); s.add_argument("--note"); s.set_defaults(fn=cmd_approve)
+
+    s = sub.add_parser("reject", help="HUMAN GATE: send the run back to draft")
+    s.add_argument("--id"); s.add_argument("--reason"); s.set_defaults(fn=cmd_reject)
+
+    s = sub.add_parser("finish", help="mark the run terminal")
+    s.add_argument("--status", required=True); s.add_argument("--id"); s.add_argument("--note")
+    s.set_defaults(fn=cmd_finish)
+
+    s = sub.add_parser("status", help="stream the append-only event log")
+    s.add_argument("--id"); s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("gates", help="show gate verdicts; exit 0 iff all required gates green")
+    s.add_argument("--id"); s.set_defaults(fn=cmd_gates)
+
+    s = sub.add_parser("active", help="print the ACTIVE run id"); s.set_defaults(fn=cmd_active)
+
+    s = sub.add_parser("claim", help="make THIS Claude Code session the run's owner (resume)")
+    s.add_argument("--id"); s.set_defaults(fn=cmd_claim)
+
+    s = sub.add_parser("set-active", help="set the ACTIVE run id")
+    s.add_argument("run_id"); s.set_defaults(fn=cmd_set_active)
+
+    s = sub.add_parser("list", help="list all runs"); s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("rebuild", help="reconstruct state.json from status.jsonl and persist it")
+    s.add_argument("--id")
+    s.add_argument("--print-only", dest="print_only", action="store_true",
+                   help="show the reconstruction without writing state.json")
+    s.set_defaults(fn=cmd_rebuild)
+    return p
+
+def main(argv=None) -> None:
+    args = build_parser().parse_args(argv)
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

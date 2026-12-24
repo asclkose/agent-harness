@@ -1,0 +1,18 @@
+{
+  "_comment": "Kubernetes: dev/staging context is the sandbox. Prod signals are anchored to MUTATING verbs so reads (get/describe/logs) against prod still work — the oracle needs them.",
+  "extra_prod": [
+    "kubectl\\s+(apply|delete|create|replace|patch|scale|drain|cordon|uncordon|rollout|exec|edit|annotate|label|taint)\\b[^\\n]*--context[=\\s]+\\S*prod",
+    "kubectl\\s+(apply|delete|create|replace|patch|scale|rollout|exec|edit)\\b[^\\n]*-n[=\\s]+\\S*prod",
+    "helm\\s+(install|upgrade|uninstall|rollback|delete)\\b[^\\n]*--namespace[=\\s]+\\S*prod"
+  ],
+  "hard_prod": [
+    "--context[=\\s]+\\S*prod",
+    "-n[=\\s]+\\S*prod",
+    "--namespace[=\\s]+\\S*prod"
+  ],
+  "sandbox_allow": [
+    "--context[=\\s]+\\S*(dev|staging|minikube|kind-)",
+    "-n[=\\s]+\\S*(dev|staging)",
+    "--namespace[=\\s]+\\S*(dev|staging)"
+  ]
+}

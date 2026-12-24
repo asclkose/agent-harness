@@ -1,0 +1,12 @@
+{
+  "_comment": [
+    "USD per 1M tokens. EDIT THESE — they are a starting point, not authoritative.",
+    "Models absent from this file still have their tokens counted; they are just excluded",
+    "from the cost estimate and listed as 'unpriced' so you know the number is partial.",
+    "cache_write defaults to input*1.25 and cache_read to input*0.10 when omitted.",
+    "Check current list prices at https://claude.com/pricing before trusting any total."
+  ],
+  "claude-sonnet-4-6": { "input": 3.0, "output": 15.0 },
+  "claude-haiku-4-5-20251001": { "input": 1.0, "output": 5.0 },
+  "claude-haiku-4-5": { "input": 1.0, "output": 5.0 }
+}

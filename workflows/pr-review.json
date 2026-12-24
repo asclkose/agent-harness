@@ -1,0 +1,174 @@
+{
+  "name": "pr-review",
+  "description": "Review someone else's pull request: draw it on a whiteboard, size it, check the reviewer's background, run it in isolation, review in fresh contexts, verify every finding, write it up for a human to post in their own words, and persist what was learned.",
+  "when": "A PR link or number plus 'review', 'look at', 'check', 'is this good', 'should I approve'. The PR is someone else's (for your own PR, use implement's `pr` phase). Never posts anything.",
+  "writes_code": false,
+  "tiers": [
+    "T0",
+    "T1",
+    "T2",
+    "T3"
+  ],
+  "default_tier": "T2",
+  "phases": [
+    {
+      "id": "whiteboard",
+      "do": "Draw the PR on the workspace's review whiteboard before reviewing it, so the human (and you) understand the change at a high level first. If `{bin}/wf config` has no `whiteboard`, pass with --evidence 'no whiteboard configured'. Otherwise drive it with `{bin}/whiteboard` (no install; boards are written as the user signed in on this machine): check `{bin}/whiteboard status`, then read `{bin}/whiteboard call session_get_instructions` and follow it. Write for the user's level, which overrides the server's default reader (stated preference, 2026-10-27): make it very simple, for someone with no context on this codebase, team or product area; plain words and short sentences; define each term the first time it appears. Then add a 'Deep dives' section with one collapsed subsection (`defaultCollapsed: true`, a one-line `summary`) per technical term the board introduces (libraries, protocols, domain concepts, internal names): what it is, an everyday analogy, how it shows up in this PR, and a link to read more. Count these toward the prose budget only once: simplicity beats brevity here. Read-only lookups can be one call each (`{bin}/whiteboard call <tool> '<json args>'`). Write the board from one script through `{bin}/whiteboard pipe` (JSON lines `{\"tool\", \"args\"}` in, `{\"ok\", \"text\"}` out): the server ends an activity when its process exits, so begin, every edit and end must share one session. Create the board with `session_create({title: 'PR #<N>: <title>'})` (no `owner`: it stays private to the user; sharing makes it readable org-wide, so only on request), print its url once, call `session_activity_begin` and pass its activityId on every `session_edit` (presence lapses after 3 minutes without an edit or `session_activity_update`). Read the PR (`gh pr view <N>`, `gh pr diff <N>`, the linked ticket) and write the sections the instructions name: what/why, design, implementation, quiz last. Link code with permalinks at the PR head sha (`headRefOid`), copying exact lines. Write for a reader with no context on the team's systems: plain words, short sentences, an everyday analogy and a concrete example before any jargon. Give every technical term the change introduces or relies on its own collapsed deep-dive section (what it is, a tiny example, why it matters here), grouped under a 'Words you need' section near the top. Scale it to the tier: T0 what/why and a one-question quiz; T1 adds design; T2 and above the full board. No findings yet: the write phase adds them before the quiz. Read it back with `session_get({sessionId, full: true})`, fix contradictions, then `session_activity_end`. If the whiteboard is unavailable (`status` or `call` exits 2), tell the user the fix (`wf config` -> `whiteboard.sign_in`) and pass with the reason as evidence; never block the review on it. Pass with --evidence: the board url (or 'unavailable: <reason>').",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T0": 4,
+        "T1": 8,
+        "T2": 12,
+        "T3": 15
+      }
+    },
+    {
+      "id": "intake",
+      "do": "Read the PR: `gh pr view <N> --json title,author,body,files,changedFiles,additions,deletions,headRefOid,headRefName,baseRefName,baseRefOid,reviews,comments` and `gh pr diff <N> --name-only`. Read the linked ticket (Linear) for intent. Size it: `{bin}/wf tier --files <paths> --added <n> --deleted <n> [--signals ...]`. If the suggestion differs from the tier this run started at, restart at the suggested tier (raise freely; lowering needs a reason). Read the workspace config (`{bin}/wf config`): reviews dir, knowledge base, misses log, learner profile, team rules, external reviewers. Tell the user the tier and the time estimate (`{bin}/wf status`) before going further. Pass with --evidence: the intent in one sentence, the tier and why.",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T0": 3,
+        "T1": 5,
+        "T2": 8,
+        "T3": 10
+      }
+    },
+    {
+      "id": "background",
+      "tiers": [
+        "T1",
+        "T2",
+        "T3"
+      ],
+      "do": "Background check for the human reviewer. List the concepts this PR needs to be understood (libraries, protocols, product domain, the code paths it touches, test and deploy mechanics). For each, look up the reviewer's recorded level in the learner profile (`{bin}/wf config` → `learner_profile`: strengths, weak areas, gaps ledger). Write two sections into the review file: 'Background you may be missing' (concept → why this PR needs it → recorded level with its source → what a reviewer without it would miss) and 'Proposed study' (proposals only, each mapped to an existing lesson or roadmap unit in the study index (`{bin}/wf config` → `study_index`) if one exists, with a time estimate). Do not instruct; propose. If no learner profile is configured, write 'no profile' and move on. Pass with --evidence: each concept with the recorded level and its source line (or 'no gaps: <why>'), so the check is visible, not asserted.",
+      "gate": true,
+      "est_min": {
+        "T1": 3,
+        "T2": 5,
+        "T3": 8
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "isolate",
+      "tiers": [
+        "T1",
+        "T2",
+        "T3"
+      ],
+      "do": "Fetch the PR head AND its base branch into private refs (the local clone is usually behind, and a stale base turns a small PR into thousands of files): `git -C <repo> fetch origin +refs/pull/<N>/head:refs/wf/pr-<N> +refs/heads/<baseRefName>:refs/wf/base-<N>`. Check it out in a scratch worktree (`git -C <repo> worktree add --detach <scratch>/<repo-name>-pr-<N> refs/wf/pr-<N>`), never in the user's tree. Compute `B=$(git -C <repo> merge-base refs/wf/base-<N> refs/wf/pr-<N>)` and confirm `git -C <repo> diff --name-only $B...refs/wf/pr-<N> | wc -l` equals the PR's `changedFiles`; if it does not, the base is wrong: stop and fix it before mapping anything. Check mergeability against the current base (`git -C <repo> merge-tree --write-tree --name-only refs/wf/base-<N> refs/wf/pr-<N>`). Map the PR's reach from the worktree (it is the PR head): if the workspace has a codebase map (`{bin}/wf config` → `codebase_map`), run its `impact` with `--repo <worktree> --diff $B...HEAD` and keep the output: cross-service callers, tests that cover the code, deploy units, failure-modes page, and its notes about deleted files. More than one deploy unit or a caller in another service is a T3 signal (deploy order): restart at T3 if so. Run the tests and linters the PR touches, using the workspace build map (`{bin}/wf config` → `build_map`). At the end of the run remove the worktree and the refs (`git worktree remove`, `git update-ref -d refs/wf/pr-<N>` and `refs/wf/base-<N>`). Pass with --evidence: commands and results, including the file-count check.",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 3,
+        "T2": 5,
+        "T3": 8
+      }
+    },
+    {
+      "id": "checklist",
+      "tiers": [
+        "T1",
+        "T2",
+        "T3"
+      ],
+      "do": "Build the reviewer's checklist for THIS diff from: the workspace reviewer checklist (`{bin}/wf config` → `reviewer_traps`), every knowledge-base entry whose paths match the changed files, the misses-log patterns that apply, and the codebase-map impact output from isolate (who else calls this, what deploys, how it fails). Then predict who will review it and what each will ask (`{bin}/wf config` → `reviewer_profiles`), so the review covers those questions first. Seams first: callers in other services, in-flight work during a deploy, deploy order, trust boundaries. If the workspace build map (`{bin}/wf config` → `build_map`) gives a real-client recipe for the changed area, add a checklist item: did the author run it, and do the test plan's calls cover the changed entry points? Faked-dependency tests are not that run. Pass with --evidence: the checklist items that apply to this diff (with their trap/knowledge IDs) and the predicted reviewers. As of 2026-11-03: Read `{bin}/../docs/CHANGE-CHECKS.md` -> Contract-first implementation and review, and add only applicable contract/native-feature/justified-type/reuse checks to the checklist passed to reviewers.",
+      "gate": true,
+      "est_min": {
+        "T1": 2,
+        "T2": 3,
+        "T3": 5
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "review",
+      "do": "T0: read the diff yourself against the team rules and the knowledge base; one pass. T1 and above, pass 1: three reviewers in parallel, each in a FRESH context, dispatched in ONE message as three Agent calls (their definitions pin Opus 5.5 at medium effort): `review-happy-path`, `review-edge-cases` and `review-chaos` (runs the PR's code in the worktree to break it; never edits files). Give each the diff, the intent, the checklist and the worktree path. Before the next pass, drop findings that are out of the PR's stated scope (note them for the author as follow-ups) and keep the rest for verify, which decides which are true. List every reviewer that ran in the findings file's top-level `reviewers` array, even one that found nothing. Pass 2 (T2 and above, only if pass 1 added findings above `low`): one fresh `review-judge`. Ground claims in the source of truth (the schema, the caller, the producer), not the PR's own description. At every tier read the existing bot and human comments (`gh pr view <N> --comments`, `gh api repos/<o>/<r>/pulls/<N>/comments`): don't repeat what is already raised, and note where you disagree. External reviewers (`{bin}/wf config` → `external_reviewers`, which says how each is used here): at T2 and above also run the `code-review` skill on the PR as an independent second reviewer (never with --comment); at T3, or when a changed path matches the `security` entry's triggers (auth, trust boundaries, injected parameters), also run the `security-review` skill (read-only; it never posts). Merge into one findings JSON: {\"findings\": [{severity, file, line, claim, evidence, found_by}]}; every finding needs its claim and its evidence. When you will run another pass (the last one added findings and budget remains), record this one with `{bin}/wf iterate --evidence <findings.json>`; otherwise pass the gate with the merged findings of all passes. If the budget runs out before a pass comes back quiet, the last `{bin}/wf iterate` moves on: the gate keeps every pass's findings for verify, so give that last iterate the merged findings of all passes, and say in the report that the review did not converge.",
+      "loop": {
+        "max_iterations": {
+          "T0": 1,
+          "T1": 1,
+          "T2": 2,
+          "T3": 2
+        },
+        "until": "a fresh pass adds no new finding above `low`"
+      },
+      "fresh_context": true,
+      "gate": true,
+      "evidence": "findings",
+      "est_min": {
+        "T0": 5,
+        "T1": 10,
+        "T2": 25,
+        "T3": 40
+      },
+      "on_budget": "advance"
+    },
+    {
+      "id": "verify",
+      "tiers": [
+        "T1",
+        "T2",
+        "T3"
+      ],
+      "do": "The `review-verifier` subagent, in a SEPARATE fresh context, tries to reproduce every finding in the worktree: a probe script, a failing test, a command. It keeps each finding's file and claim as written and sets `verdict` on each: CONFIRMED (reproduced; `evidence` replaced with its own command and output), PLAUSIBLE (reasoned from the source but not reproduced; `verdict_note` says why not) or REJECTED (does not hold; `verdict_note` says what it observed). A lowered severity needs a `severity_note`. A reviewer never verifies its own findings. The gate refuses dropped or reworded findings, a CONFIRMED that still carries the reviewer's evidence, and a PLAUSIBLE or REJECTED with no reason.",
+      "gate": true,
+      "evidence": "findings-verified",
+      "fresh_context": true,
+      "est_min": {
+        "T1": 5,
+        "T2": 15,
+        "T3": 25
+      }
+    },
+    {
+      "id": "write",
+      "do": "Write the review into the reviews dir (`{bin}/wf config` → `reviews_dir`) as `YYYY-MM-DD-pr-<N>.md` from its template (`{bin}/wf config` → `review_template`): bottom line (approve / request changes / questions), ranked findings with file:line (at T1 and above with the verifier's CONFIRMED / PLAUSIBLE verdict and reproduction; at T0 marked UNVERIFIED), design questions, what is right, what was not checked, 'Likely reviewers and what they will ask', and 'Comments to post' tagged the way the team tags review comments (see the reviewer checklist), as notes the human rewrites in their own words. NEVER post, comment, approve or request changes on the PR: a human review under the human's name is a compliance requirement. If the whiteboard phase made a board, link it in the review file and add a 'Review notes' section to the board, inserted with `afterId` before the quiz (callouts: `danger` for a likely bug, `warning` for a risk, `info` for a question), replacing the quiz if its answers changed. Add a row to the reviews index (`{bin}/wf config` → `reviews_index`). Pass with --evidence <the review file path>.",
+      "gate": true,
+      "est_min": {
+        "T0": 3,
+        "T1": 5,
+        "T2": 10,
+        "T3": 15
+      },
+      "evidence": "file",
+      "file_rules": {
+        "under": "reviews_dir",
+        "name": "^\\d{4}-\\d{2}-\\d{2}-pr-\\d+\\.md$",
+        "contains": [
+          "## Comments to post"
+        ],
+        "not_contains": [
+          "<One or two sentences why.>",
+          "# PR #<N>"
+        ]
+      }
+    },
+    {
+      "id": "capture",
+      "do": "Persist what will matter for the next review. (1) New durable knowledge (a rule, a bug class, a domain fact such as a schema shape, a testing tool, a design to avoid) → one dated entry in the knowledge base with its source and paths. (2) Misses: compare our findings with the bot and human comments already on the PR; anything they raised that we did not is a miss, and anything we raised that they did not is a catch. Append misses to the misses log. (3) `{bin}/activity log --kind eval` with counts, with `ACTIVITY_ROOT` set to `{bin}/wf config` → `activity_root` so work records stay in the work repo. Pass with --evidence naming what you recorded.",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T0": 2,
+        "T1": 3,
+        "T2": 5,
+        "T3": 5
+      }
+    },
+    {
+      "id": "report",
+      "do": "Tell the user the bottom line, the top findings with their verdicts, the background gaps in one line, the link to the review file and the whiteboard url, and estimate vs actual (`{bin}/wf status`). Remind them that comments are theirs to write and post.",
+      "gate": false,
+      "est_min": {
+        "T0": 1,
+        "T1": 2,
+        "T2": 2,
+        "T3": 3
+      }
+    }
+  ],
+  "on_exhausted": "The review was stopped before it finished. Write up everything found so far with verdicts, and tell the human the PR needs a deeper look (or a co-reviewer) than this budget allows. Do not raise the budget."
+}

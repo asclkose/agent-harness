@@ -1,0 +1,49 @@
+{
+  "name": "context-diet",
+  "description": "Cut what is resident in every session until it fits a budget. The only workflow whose loop condition is a number, so it can terminate honestly.",
+  "when": "Session startup feels heavy, agent-doctor warns on the resident budget, codeburn reports a low config-health grade, or after adding several skills or MCP servers.",
+  "writes_code": false,
+  "destructive": true,
+  "phases": [
+    {
+      "id": "measure",
+      "do": "Get the real number, not the convenient one. `{bin}/agent-doctor --json` for skill-description tokens, MCP coverage, memory-file sizes and hook count. `codeburn context` for the exact system-prompt + tool-schema + memory total, which is the figure that actually dominates. Record both, and record which is which - measuring only skill descriptions is how this was previously understated by ~20x.",
+      "gate": false
+    },
+    {
+      "id": "rank",
+      "do": "Order candidates by resident cost descending - biggest first, never easiest first. Typical order: unused MCP servers (tool schemas, often the largest single item), never-invoked skills, oversized global memory, conditional knowledge sitting in memory that belongs in a skill body, duplicated content across memory files. Attach the measured token cost to each line.",
+      "gate": true
+    },
+    {
+      "id": "prune",
+      "do": "Cut from the top of the ranked list. Remove or trim unused MCP servers. Archive never-invoked skills rather than deleting them. Move conditionally-relevant sections out of global memory into skill bodies - that converts a standing cost into a free one. Prefer `codeburn optimize --apply` for config-class items so every change is journaled and `act undo` can revert it. Never cut a memory rule the human added deliberately without asking.",
+      "gate": false
+    },
+    {
+      "id": "remeasure",
+      "do": "Re-run both measurements and compare against the numbers from `measure`. If resident is at or under budget, pass. If not, and a safe cut remains on the ranked list, iterate. If no safe cut remains, stop and say the budget is wrong rather than cutting something needed.",
+      "loop": {
+        "max_iterations": 3,
+        "until": "resident tokens are at or under budget, or no safe cut remains on the ranked list"
+      },
+      "gate": true
+    },
+    {
+      "id": "verify",
+      "do": "Confirm nothing broke: run the test suite, start a fresh shell, and check that every skill and MCP server still referenced by a workflow or skill is still installed. A diet that removes something load-bearing is a regression, not a saving.",
+      "gate": true
+    },
+    {
+      "id": "log",
+      "do": "Record this work so a future agent can reconstruct it. `{bin}/activity log --kind change --scope <path> --summary \"...\" --why \"...\" --how \"...\" --verify \"<suite result>\" --ref <sha>` for every change, one entry per distinct change - not one entry for the whole session. The `why` is mandatory: a change entry without it cannot catch anyone up later, and the fidelity probe will flag it. If anything was learned, run the `retro` workflow rather than burying the lesson in a commit message. Finish with `{bin}/activity views`.",
+      "gate": true
+    },
+    {
+      "id": "record",
+      "do": "Append to BASELINE.md: before and after for both measurements, what was cut with its measured saving, and what was deliberately kept and why. If the budget itself was raised, state the reason - an unexplained threshold change makes every later comparison meaningless.",
+      "gate": false
+    }
+  ],
+  "on_exhausted": "Three passes without reaching the budget means the budget is wrong or the remaining cost is load-bearing. Report the current number, the cuts already made, and the cheapest remaining candidate with its risk. Do not delete something you cannot prove is unused, and do not silently raise the budget to declare success."
+}

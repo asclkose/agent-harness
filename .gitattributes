@@ -1,0 +1,3 @@
+# Bash and Python scripts break on CRLF ("\r: command not found"). Force LF on every
+# checkout, including Windows clones where core.autocrlf=true is the Git default.
+* text=auto eol=lf

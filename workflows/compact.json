@@ -1,0 +1,58 @@
+{
+  "name": "compact",
+  "description": "Periodically compact the activity log into archives and promote recurring learnings, without losing the detail that makes catch-up possible.",
+  "when": "Monthly, when activity/log.jsonl gets long, or when catch-up starts feeling slow. Also after a burst of work that produced many entries.",
+  "writes_code": false,
+  "destructive": true,
+  "phases": [
+    {
+      "id": "assess",
+      "do": "`{bin}/activity stats`. Report entry count, span, per-area distribution, learning count, how many learnings are still un-ingrained, and the catch-up fidelity percentage. Nothing is changed in this phase.",
+      "gate": false
+    },
+    {
+      "id": "repair",
+      "do": "Fix thin entries BEFORE compacting them - a change entry missing `why` or `how` becomes permanently useless once archived. For each thin entry, recover the reason from git history, the diff, or the evidence dir, and rewrite it. If the reason genuinely cannot be recovered, mark it explicitly as unrecoverable rather than leaving it blank.",
+      "loop": {
+        "max_iterations": 2,
+        "until": "activity stats reports 100% fidelity, or every remaining gap is explicitly marked unrecoverable"
+      },
+      "gate": true
+    },
+    {
+      "id": "digest",
+      "do": "`{bin}/activity digest` for every day not yet digested. Daily digests are the human-readable layer that survives log pruning.",
+      "gate": false
+    },
+    {
+      "id": "promote",
+      "do": "Ingrain by recurrence. For every learning with recurrence >= 3 still sitting at note or doc, either write the mechanism and `{bin}/activity promote --to test|tool`, or record why it cannot be mechanised. Recurrence is the signal: a lesson relearned three times is not a note, it is a missing check. Then `{bin}/activity ingrain` writes the durable global lessons and preferences into activity/global/INGRAINED.md (loaded into every session by the context pack) - only lessons that apply to every project, inside its line budget.",
+      "loop": {
+        "max_iterations": 3,
+        "until": "no learning with recurrence >= 3 remains at note or doc without a written reason"
+      },
+      "gate": true
+    },
+    {
+      "id": "cascade",
+      "gate": true,
+      "do": "Cascade and re-ingrain. `{bin}/activity cascade --apply` for anything that has become durable and general since the last compaction, then `{bin}/activity ingrain` to refresh the memory-file block. A learning that recurred across projects and is still only in one repo's store is a learning the next project will have to relearn."
+    },
+    {
+      "id": "archive",
+      "do": "`{bin}/activity archive --month <YYYY-MM>` for each fully-closed month. The command verifies every archived entry id appears in the archive file BEFORE pruning, and refuses to prune otherwise - do not bypass that. Only pass --prune once the archive is written and verified.",
+      "gate": true
+    },
+    {
+      "id": "reindex",
+      "do": "`{bin}/activity views` to regenerate every per-directory ACTIVITY.md and activity/INDEX.md from the post-compaction state.",
+      "gate": false
+    },
+    {
+      "id": "verify",
+      "do": "The compaction is only correct if catch-up still works. Run `{bin}/activity catchup --all --full` and confirm that every archived month is still represented and that a reader could reconstruct what happened and why. Spot-check three archived entries against their original commits. If detail was lost, restore it from the archive - the archive, not the pruned log, is now the source for that period.",
+      "gate": true
+    }
+  ],
+  "on_exhausted": "Stop and report rather than pruning. An un-compacted log is merely long; a compacted log that lost the reasoning is permanently damaged. If fidelity cannot be reached, archive WITHOUT --prune and leave the log intact."
+}

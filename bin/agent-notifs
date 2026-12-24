@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""agent-notifs - which Claude agents finished while you were away?
+
+Claude Code fires a hook when an agent stops; the hook records a pending notice
+that stays pending until you next submit a prompt to that session. This reads
+those notices, so a completion you missed is still here tomorrow.
+
+  agent-notifs                  pending notices, oldest first
+  agent-notifs --full           include body text, transcript path, delivery
+  agent-notifs --history 20     last 20 notifications, delivered or not
+  agent-notifs --json           machine-readable
+  agent-notifs --clear          acknowledge everything pending
+  agent-notifs --undelivered    history entries no channel actually delivered
+
+Exit: 0 nothing pending - 1 notices pending - 2 no state directory yet
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get("CLAUDE_NOTIF_DIR") or Path.home() / ".claude" / "notifications")
+PENDING = ROOT / "pending"
+HISTORY = ROOT / "history.jsonl"
+
+KIND_MARK = {"done": "✓", "subagent": "↳", "task": "⚙", "attention": "!"}
+
+
+def ago(epoch):
+    if not epoch:
+        return "?"
+    secs = max(0, int(time.time()) - int(epoch))
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= size:
+            return f"{secs // size}{unit} ago"
+    return f"{secs}s ago"
+
+
+def read_pending():
+    if not PENDING.is_dir():
+        return []
+    out = []
+    for f in PENDING.glob("*.json"):
+        try:
+            out.append(json.loads(f.read_text()))
+        except Exception:
+            continue
+    return sorted(out, key=lambda r: r.get("epoch") or 0)
+
+
+def read_history(limit=None):
+    if not HISTORY.exists():
+        return []
+    rows = []
+    for line in HISTORY.read_text(errors="replace").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    return rows[-limit:] if limit else rows
+
+
+def live_panes():
+    """pane_id -> is-still-open, so we can flag notices whose pane is gone."""
+    if os.environ.get("HERDR_ENV") != "1" or not shutil.which("herdr"):
+        return None
+    try:
+        p = subprocess.run(["herdr", "pane", "list"], capture_output=True, text=True, timeout=3)
+        if p.returncode != 0:
+            return None
+        panes = json.loads(p.stdout).get("result", {}).get("panes", [])
+        return {q.get("pane_id") for q in panes}
+    except Exception:
+        return None
+
+
+def show(rows, full, alive):
+    for r in rows:
+        mark = KIND_MARK.get(r.get("kind"), "-")
+        pane = r.get("pane_id") or "-"
+        gone = " (pane closed)" if alive is not None and pane not in alive and pane != "-" else ""
+        print(f"  {mark} {ago(r.get('epoch')):>8}  {r.get('label') or '?'}{gone}")
+        print(f"      {r.get('kind')} · pane {pane} · {r.get('cwd') or '?'}")
+        if full:
+            body = (r.get("body") or "").strip()
+            if body:
+                print(f"      {body}")
+            delivery = r.get("delivery")
+            if delivery is not None:
+                print(f"      delivered via: {', '.join(delivery) or 'nothing'}")
+            if r.get("transcript_path"):
+                print(f"      transcript: {r['transcript_path']}")
+            if r.get("session_id"):
+                print(f"      session: {r['session_id']}")
+        print()
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--full", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--clear", action="store_true")
+    ap.add_argument("--undelivered", action="store_true")
+    ap.add_argument("--history", nargs="?", type=int, const=20, default=None)
+    ap.add_argument("-h", "--help", action="store_true")
+    args = ap.parse_args()
+
+    if args.help:
+        print(__doc__.rstrip())
+        return 0
+
+    if not ROOT.is_dir():
+        print(f"No notification state at {ROOT}.")
+        print("The Stop/SubagentStop hooks create it on first agent completion.")
+        print("next: check `jq .hooks ~/.claude/settings.json`")
+        return 2
+
+    if args.clear:
+        n = 0
+        for f in PENDING.glob("*.json"):
+            try:
+                f.unlink()
+                n += 1
+            except Exception:
+                pass
+        print(f"Acknowledged {n} pending notice{'s' if n != 1 else ''}.")
+        return 0
+
+    if args.undelivered:
+        rows = [r for r in read_history() if not r.get("delivery")
+                or r.get("delivery") in (["none"], [])
+                or any(d.startswith("suppressed") for d in r.get("delivery", []))]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        if not rows:
+            print("Every notification reached at least one channel.")
+            return 0
+        print(f"{len(rows)} notification(s) that no channel delivered:\n")
+        show(rows, args.full, None)
+        print("next: agent-notifs --history 20 --full")
+        return 0
+
+    if args.history is not None:
+        rows = read_history(args.history)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        if not rows:
+            print("No notification history yet.")
+            return 0
+        delivered = sum(1 for r in rows if r.get("delivery") and not
+                        any(d.startswith("suppressed") for d in r["delivery"]))
+        print(f"Last {len(rows)} notification(s) · {delivered} delivered, "
+              f"{len(rows) - delivered} suppressed or dropped\n")
+        show(rows, args.full, live_panes())
+        return 0
+
+    rows = read_pending()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 1 if rows else 0
+
+    if not rows:
+        print("Nothing pending - every agent that finished has been picked back up.")
+        print("next: agent-notifs --history 20")
+        return 0
+
+    kinds = {}
+    for r in rows:
+        kinds[r.get("kind", "?")] = kinds.get(r.get("kind", "?"), 0) + 1
+    summary = " · ".join(f"{v} {k}" for k, v in sorted(kinds.items()))
+    print(f"{len(rows)} agent{'s' if len(rows) != 1 else ''} waiting on you  ({summary})\n")
+    show(rows, args.full, live_panes())
+    print("next: agent-notifs --full   |   agent-notifs --clear")
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

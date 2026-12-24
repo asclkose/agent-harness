@@ -1,0 +1,55 @@
+{
+  "name": "clean-workspace",
+  "description": "Audit everything prunable, get approval, then prune and verify. Keeps logs, indexes, skills and agent state small enough to be cheap to load.",
+  "when": "'clean up', 'the workspace is a mess', periodic hygiene, or when agent-doctor / codeburn optimize reports bloat. Run it when session startup feels slow.",
+  "writes_code": false,
+  "destructive": true,
+  "phases": [
+    {
+      "id": "inventory",
+      "do": "Count and size everything prunable. Delete NOTHING in this phase. Sweep: idle `{bin}/wt` slots (`{bin}/wt status`); `.review/` evidence dirs and their ages; `.wf/` state for finished or aborted runs; `__pycache__` and `*.pyc`; build/test logs (`build.log`, `*.log`); orphaned local branches (merged, or no upstream and stale); memory files over budget (global AGENTS.md, project AGENTS.md); never-invoked skills (`codeburn optimize`); configured-but-unused MCP servers (`{bin}/agent-doctor`); exported artifacts under `.lavish/`. Report a table: item, count, size, age.",
+      "gate": false
+    },
+    {
+      "id": "classify",
+      "do": "Sort every item into SAFE / NEEDS-REVIEW / NEVER-TOUCH, each with a one-line reason. SAFE means regenerable or provably unused. NEVER-TOUCH covers anything uncommitted, any live `{bin}/wt` claim, anything an active run depends on, and any memory file whose content is not duplicated elsewhere. When you cannot prove an item is safe, it is NEEDS-REVIEW - never SAFE by default.",
+      "gate": true
+    },
+    {
+      "id": "propose",
+      "do": "One table for the human: item, size reclaimed, age, classification, and why it is safe to remove. Total reclaimable space. Put NEEDS-REVIEW items in a separate list with the specific question for each.",
+      "gate": false
+    },
+    {
+      "id": "confirm",
+      "do": "HUMAN GATE. Nothing is deleted before this. Present the proposal and wait. The human may approve all, approve a subset, or decline. Record exactly what was approved - the execute phase may touch nothing else.",
+      "human": true,
+      "gate": true
+    },
+    {
+      "id": "execute",
+      "do": "Prune ONLY the approved list. Prefer the tool that owns each thing over raw rm: `{bin}/wt clean` for slots, `git branch -d` (never -D) for merged branches, `codeburn optimize --apply` for config-class items so it is journaled and undoable. Log every removal with its path and size. If any single removal fails, keep going and report it - do not abort the whole run.",
+      "gate": false
+    },
+    {
+      "id": "verify",
+      "do": "Re-run the inventory. Every approved item must be gone and every unapproved item must still be present. If an approved item survived, report it rather than retrying blindly. If an UNAPPROVED item is missing, that is a serious bug - stop and report it.",
+      "loop": {
+        "max_iterations": 2,
+        "until": "inventory shows every approved item gone and every unapproved item intact"
+      },
+      "gate": true
+    },
+    {
+      "id": "log",
+      "do": "Record this work so a future agent can reconstruct it. `{bin}/activity log --kind change --scope <path> --summary \"...\" --why \"...\" --how \"...\" --verify \"<suite result>\" --ref <sha>` for every change, one entry per distinct change - not one entry for the whole session. The `why` is mandatory: a change entry without it cannot catch anyone up later, and the fidelity probe will flag it. If anything was learned, run the `retro` workflow rather than burying the lesson in a commit message. Finish with `{bin}/activity views`.",
+      "gate": true
+    },
+    {
+      "id": "record",
+      "do": "Append to BASELINE.md: what was reclaimed, the before/after resident-token numbers from agent-doctor, and anything the human declined (so it is not re-proposed next run).",
+      "gate": false
+    }
+  ],
+  "on_exhausted": "Report which approved items could not be removed and why, and leave everything else alone. Never escalate to a force flag to satisfy the verify gate - an item that resists deletion is telling you something."
+}

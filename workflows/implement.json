@@ -1,0 +1,234 @@
+{
+  "name": "implement",
+  "description": "Build a change, then loop a test harness and an adversarial judge until both stop finding problems.",
+  "when": "Default for real work: 'add X', 'fix Y', 'refactor Z' where correctness matters more than turnaround.",
+  "writes_code": true,
+  "tiers": [
+    "T1",
+    "T2",
+    "T3"
+  ],
+  "default_tier": "T2",
+  "phases": [
+    {
+      "id": "isolate",
+      "do": "Work in a worktree of the repo the code lives in, wherever this session started. Find the repo in `{bin}/wf config --json` → `repos` (the plain listing only counts its fields). If it names its own `worktree` command, use that from inside the repo, as written (it lays the worktree out and preps it the way the repo needs; follow its `branch_names` rule): `cd <path> && <worktree command with your branch>`, and the worktree is at its `worktree_path` (or, when the branch already had a worktree, the path the command reports). Otherwise: `cd \"$(cd <path> && {bin}/wt <branch>)\"` (it tracks origin/<branch> when that exists, else branches off the freshly fetched default branch). Check the command's exit status and the path it reports; on failure stop, never build in the current tree. Each Bash call is a fresh shell, so `cd <worktree>` again in every call (or use `git -C <worktree>`). Pass with --evidence <the worktree path>: the gate checks it is a working tree of a configured repo, made the repo's way, not its own checkout. A change outside the code repos (workspace notes, harness files) passes with `--override \"<why>\"`. When the work is done, remove a worktree this run created the same way it was made (the repo's `prune` command, or `{bin}/wt release <worktree>`). If the command attached to a worktree that already existed (it says so, e.g. the user's own), leave that one in place.",
+      "gate": true,
+      "est_min": {
+        "T1": 2,
+        "T2": 3,
+        "T3": 5
+      },
+      "evidence": "worktree"
+    },
+    {
+      "id": "recall",
+      "do": "Read the target repo's own rules before writing code: `<repo>/CLAUDE.md` and `AGENTS.md`, plus any in the directories you will touch. A session started elsewhere, such as the workspace root, does not load them; the workspace forwards the repo's listed hooks (`repos.<name>.hooks`) but not the rest of its settings, so follow the repo's written rules yourself. Check memory, $LEARNINGS_DIR, and any decided spec for this task before writing code. If a spec exists, follow it; if it contradicts what you were about to do, stop and say so. Also read the workspace review knowledge base and misses log (`{bin}/wf config` → `knowledge`, `misses`): every entry that matches the paths you will touch is a rule for this change. If the workspace has a codebase map (`{bin}/wf config` → `codebase_map`), run its `impact` on the files and symbols you plan to touch (no diff exists yet) and keep the output: cross-service callers, covering tests, deploy units and the failure-modes page. More than one deploy unit or a caller in another service is a T3 signal (deploy order). Read the workspace reviewer checklist (`reviewer_traps`) before writing code, not after.",
+      "gate": false,
+      "est_min": {
+        "T1": 3,
+        "T2": 5,
+        "T3": 10
+      }
+    },
+    {
+      "id": "review_plan",
+      "do": "Before implementation, call `implementation_gate` ALONE: no concurrent writes or agents. Supply a compact summary, 1-3 steps, 1-3 risks, an estimate, and risk `ordinary` or `high`. Classify auth/permissions/data-loss/API/infra changes or T3 as high; uncertainty is high. The tool displays the review UI and RETURNS a receipt path. Only an ordinary local plan may auto-approve after a visible, untouched 15-second Pi countdown; high-risk plans require explicit approval. Pass with `{bin}/wf pass --evidence <receipt path>` only for `approved` or `timeout_approved`. Feedback requires revision and a fresh review; wait, cancel and abort do not authorize implementation. Outside Pi (or when the tool/UI is unavailable), show the compact summary, steps, risks and estimate, ask for explicit approval, and save a manual JSON receipt with the exact user approval quote; never use sleep-based auto-approval. Receipts use version=1, a fresh UUID gate_id, and the run_id, workflow and absolute state_path from `{bin}/wf next --json`; include summary, steps, risks, estimate, source (`manual` for the fallback), decision (`approved` for manual approval), risk, displayed/interacted booleans, presented_at/resolved_at ISO timestamps and elapsed_ms; manual receipts also include approval_quote. This is advisory provenance, not cryptographic proof. Existing explicit human overrides remain available and auditable; separate production, publishing and deletion approvals are unchanged.",
+      "gate": true,
+      "evidence": "plan-review",
+      "est_min": {
+        "T1": 1,
+        "T2": 1,
+        "T3": 2
+      }
+    },
+    {
+      "id": "build",
+      "do": "Read the code you are about to touch and trace the flow first. Then make the smallest change that works. Reuse what exists before adding a dependency or an abstraction. Never cut security, trust-boundary validation, data-loss handling, or accessibility. As of 2026-11-03: Before editing, read `{bin}/../docs/CHANGE-CHECKS.md` -> Contract-first implementation and review; trace accepted shapes/null behavior, probe pinned-version native features, and justify custom fallbacks/helper placement. As of 2026-11-04: before writing a helper, model, enum or type, search the repo's shared-code locations (`{bin}/wf config --json` -> `repos.<name>.shared_code`) and reuse what is there; if the new code could serve another service, put it there instead of next to its first caller.",
+      "gate": false,
+      "est_min": {
+        "T1": 15,
+        "T2": 45,
+        "T3": 90
+      }
+    },
+    {
+      "id": "test",
+      "do": "Run the project's real test command, then exercise the change end-to-end as close to real user experience as the project allows. On failure: fix and re-run. Record the command and its output each pass. At T2 and above the end-to-end check is mandatory: use the workspace build map (`{bin}/wf config` → `build_map`) for how (devbox, preview environment, a real client). When the build map gives a real-client recipe for the area the diff touches, that recipe is the end-to-end check: run it, first a smoke call that proves the chain, then the changed entry points through the real client; confirm in the served build's log that the calls reached it (not a shared or production instance), and record each call and what came back. Tests that fake the client or a dependency do not count. If the recipe cannot run, say why in the evidence and carry it into the PR test plan as an unticked item; never present a faked run as a real one. Pass with --evidence naming the commands and results.",
+      "loop": {
+        "max_iterations": {
+          "T1": 3,
+          "T2": 5,
+          "T3": 5
+        },
+        "until": "suite green AND the change verified end-to-end"
+      },
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 10,
+        "T2": 25,
+        "T3": 45
+      }
+    },
+    {
+      "id": "judge",
+      "do": "LLM-as-judge, at most 2 passes at every tier. Pass 1 is three reviewers in parallel, each in a FRESH context, dispatched in ONE message as three Agent calls (their definitions pin Opus 5.5 at medium effort): `review-happy-path` (does it do what the intent says for normal input), `review-edge-cases` (valid but unusual input and states) and `review-chaos` (runs the changed code with malformed, hostile and random input to break it; never edits project files). Give each the diff, the intent, the worktree path, the test command and the checklist with resolved file paths, since a read-only reviewer cannot run `{bin}/wf config`: the workspace reviewer checklist (`reviewer_traps`), the knowledge-base and misses-log entries for the touched paths, and the codebase-map `impact` output. Merge their findings into one findings JSON (dedupe; keep `found_by`; list every reviewer that ran in a top-level `reviewers` array, even one that found nothing). Then triage every finding on two questions before touching code: is it TRUE (dispatch `review-verifier` to reproduce any finding that is reasoned rather than observed, or disputed), and is it IN SCOPE (the ticket's title and description, or the stated intent)? True and in scope: fix it. True but out of scope: status `wontfix` with reason 'follow-up', and add it to the project's follow-up list. Not true: status `rejected` with what the verifier observed. Ambiguous or product-affecting: status `escalated`, for the human. Pass 2, only if pass 1 left findings above `low`: ONE fresh `review-judge` on the fixed diff; never reuse a context that fixed something. Reviewers return typed findings {severity, file:line, claim, evidence, found_by} - never prose - and none may edit project files; the fixer never marks its own pass. Findings JSON: {\"findings\": [{severity: critical|high|medium|low|info, file, line, claim, evidence, found_by, status?: escalated|dismissed|wontfix|rejected|duplicate, reason?}]}. A clean pass goes straight to `{bin}/wf pass --evidence <its findings.json>`. Only a pass that did NOT meet the `until` condition is recorded with `{bin}/wf iterate --evidence <findings.json>`, after which you fix and run the next pass; the budget counts those failed passes. The gate refuses while any open finding is above `low`. A fixed finding is shown by its ABSENCE from the next fresh pass, never by marking it fixed.",
+      "loop": {
+        "max_iterations": {
+          "T1": 2,
+          "T2": 2,
+          "T3": 2
+        },
+        "until": "a judge pass returns zero findings above `low`"
+      },
+      "fresh_context": true,
+      "gate": true,
+      "evidence": "findings-clean",
+      "est_min": {
+        "T1": 10,
+        "T2": 20,
+        "T3": 30
+      }
+    },
+    {
+      "id": "second_opinion",
+      "tiers": [
+        "T2",
+        "T3"
+      ],
+      "do": "Independent second reviewer on the same diff, in a fresh context, different from the judge: the `code-review` skill on the working diff (never with --comment). At T3 also run `security-review`. Merge its findings with the judge's into one findings file (dedupe), fix unambiguous ones and re-dispatch the second reviewer (`{bin}/wf iterate --evidence <its new findings>`), escalate the rest. Any real finding the judge missed is a miss: append it to the misses log (`{bin}/wf config` → `misses`) with which reviewer caught it.",
+      "gate": true,
+      "evidence": "findings-clean",
+      "fresh_context": true,
+      "est_min": {
+        "T2": 10,
+        "T3": 20
+      },
+      "loop": {
+        "max_iterations": {
+          "T2": 2,
+          "T3": 2
+        },
+        "until": "a fresh second-opinion pass returns zero findings above `low`"
+      }
+    },
+    {
+      "id": "team_checklist",
+      "do": "Walk the team's own pre-review checklist for this change, item by item (`{bin}/wf config` -> `pr_checklist`; it is the author-side list of what reviewers here always ask for, not the reviewer traps). Read the whole file, not a summary of it, and every conditional ('If ...') section, deciding for each whether it applies to this diff. Write `.review/<UTC>/team-checklist.md` with one row per item: the item, `pass` / `fail` / `n.a.`, and the evidence (a command and its output, a file:line, a PR field) or, for n.a., why it does not apply. A judgement call (a flag skipped, a rule bent) is marked as such with the reason, for the human to confirm. Every `fail` is either fixed now (code or test fixes go back through `test`; a fix that changes code invalidates the judge's pass, so re-run one fresh judge pass on it) or listed under 'Open before ready' in the report and the PR description's test plan. Never mark an item pass without evidence. If `wf config` has no `pr_checklist`, pass with --evidence 'no team checklist configured'. Pass with --evidence <the checklist file>.",
+      "gate": true,
+      "evidence": "file",
+      "est_min": {
+        "T1": 5,
+        "T2": 8,
+        "T3": 10
+      }
+    },
+    {
+      "id": "risk",
+      "do": "Classify high if any hold: touches auth/credentials/secrets/permissions/crypto; changes a schema, migration, or anything that can lose data; changes a public API/CLI/wire format; touches concurrency, locking, retries, or critical-path error handling; deletes more than it adds; no test covers the change; the judge escalated anything. Otherwise low. Apply the workspace tier signals too (`{bin}/wf tier`). If risk comes out high on a T1 or T2 run, the run is under-tiered: say so and restart at T3 or switch to `gated`. Re-run the codebase-map `impact` with `--diff <base>...HEAD` on the final change; any new caller or deploy unit since recall changes the risk.",
+      "gate": false,
+      "est_min": {
+        "T1": 2,
+        "T2": 3,
+        "T3": 5
+      }
+    },
+    {
+      "id": "evidence",
+      "do": "Write .review/<UTC>/EVIDENCE.md: intent, per-gate verdicts, one artifact per claim, an auto-corrections table with why and confidence, escalations, and an explicit 'not covered' section.",
+      "gate": false,
+      "est_min": {
+        "T1": 3,
+        "T2": 5,
+        "T3": 10
+      }
+    },
+    {
+      "id": "audit",
+      "tiers": ["T3"],
+      "do": "Process audit (high-risk work only): check this run was really walked, not just recorded. `wf` checks the shape of evidence, never its truth, so a fresh auditor checks the truth. Run `{bin}/wf audit > <scratch>/audit.txt`: each phase's pass time and the gap since the previous one, its evidence and whether that file changed since, overrides, refused attempts, loop use and mechanical flags. Dispatch ONE fresh `review-process` agent (read-only; its definition pins the model) with the packet, the task or ticket text, the diff, the worktree path and the test command. It reruns the tests, checks each gate's evidence against what the phase asked for, judges every flag, compares pass times with the git log, and checks scope. Save its JSON as the findings file (it lists itself in `reviewers`). Triage as in judge: true and in scope, fix it (rerun what the finding undermines, e.g. the tests) and dispatch a NEW auditor (`{bin}/wf iterate --evidence <its findings>`); a gap that cannot be fixed after the fact (work done before `wf start`, a skipped review) is status `escalated` with what happened, so the report tells the user. Never mark a finding `fixed` yourself: a fix counts when the next fresh audit no longer reports it.",
+      "gate": true,
+      "evidence": "findings-clean",
+      "fresh_context": true,
+      "est_min": {
+        "T3": 10
+      },
+      "loop": {
+        "max_iterations": {
+          "T3": 2
+        },
+        "until": "a fresh `review-process` audit returns zero findings above `low`"
+      }
+    },
+    {
+      "id": "capture",
+      "do": "Persist what is durable so the next change and the next review apply it: a team rule, a bug class (from oncall, incidents, review), a testing tool or environment, a design to avoid, a style preference the user stated. Work-specific → one dated entry in the knowledge base (`{bin}/wf config` → `knowledge`) with its source and the paths it applies to. General → `{bin}/activity learn`; a user preference that holds everywhere → `{bin}/activity pref`. Check it is not a one-off before recording it. Pass with --evidence naming what you recorded, or 'nothing durable: <why>'.",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 3,
+        "T2": 5,
+        "T3": 5
+      }
+    },
+    {
+      "id": "log",
+      "do": "Record this work so a future agent can reconstruct it. `{bin}/activity log --kind change --scope <path> --summary \"...\" --why \"...\" --how \"...\" --verify \"<suite result>\" --ref <sha>` for every change, one entry per distinct change - not one entry for the whole session. The `why` is mandatory: a change entry without it cannot catch anyone up later, and the fidelity probe will flag it. If anything was learned, run the `retro` workflow rather than burying the lesson in a commit message. Finish with `{bin}/activity views`. In a workspace whose config names an `activity_root` (`{bin}/wf config`), set `ACTIVITY_ROOT` to it for work changes made from outside that repo. Also bring the project's home up to date (`{bin}/wf config` → `projects_dir`/<project>/): a dated line in its log, and its status, next step and links (branch, PR) in its README.",
+      "gate": true,
+      "est_min": {
+        "T1": 3,
+        "T2": 5,
+        "T3": 5
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "whiteboard",
+      "do": "Explain the change on the workspace's review whiteboard, so the human understands it before deciding on the PR. If `{bin}/wf config` has no `whiteboard`, pass with --evidence 'no whiteboard configured'. Otherwise drive it with `{bin}/whiteboard` (no install; boards are written as the user signed in on this machine): check `{bin}/whiteboard status`, then read `{bin}/whiteboard call session_get_instructions` and follow it. Write the board from one script through `{bin}/whiteboard pipe` (JSON lines `{\"tool\", \"args\"}` in, `{\"ok\", \"text\"}` out): the server ends an activity when its process exits, so begin, every edit and end must share one session. Create the board with `session_create({title: '<ticket>: <title>'})` (no `owner`: it stays private to the user; sharing makes it readable org-wide, so only on request), print its url once, call `session_activity_begin` and pass its activityId on every `session_edit`. Build it from the worktree diff against its merge base, the ticket and the gate evidence, and keep it to what the ticket asked: what/why (the ticket's problem, with a before/after on real data), design, the implementation hunk by hunk, how it was verified, what was left for follow-ups, quiz last. The code is not pushed yet: cite changed lines as `path:line` with the lines copied exactly, and link unchanged context with permalinks at the merge-base sha. Write for a reader with no context on the team's systems: plain words, short sentences, an everyday analogy and a concrete example before any jargon. Give every technical term the change introduces or relies on its own collapsed deep-dive section (what it is, a tiny example, why it matters here), grouped under a 'Words you need' section near the top. Scale it to the tier: T1 what/why, implementation and a one-question quiz; T2 and above the full board. Read it back with `session_get({sessionId, full: true})`, fix contradictions, then `session_activity_end`. Link the board in the project log. If the whiteboard is unavailable (`status` or `call` exits 2), tell the user the fix (`wf config` -> `whiteboard.sign_in`) and pass with the reason as evidence; never block the work on it. Pass with --evidence: the board url (or 'unavailable: <reason>').",
+      "gate": true,
+      "evidence": "any",
+      "est_min": {
+        "T1": 8,
+        "T2": 12,
+        "T3": 15
+      }
+    },
+    {
+      "id": "final_verify",
+      "tiers": [
+        "T2",
+        "T3"
+      ],
+      "do": "As of 2026-11-05: final-state verification AFTER all implementation and review fixes, before handoff. Read `{bin}/../docs/FINAL-VERIFICATION.md`. Run `{bin}/wf final-verify --repo <absolute worktree> --base <change-base commit> --describe` to enumerate required rule sources, including committed changes. Put the resolved base commit in the manifest as base. Read those sources fully and write an external JSON manifest: five checks (syntax, format, lint, types, tests), each an argv list and optional timeout_seconds or status na with a reason; rules covering repository, team, preferences and learnings, with source, rule, pass/na and concrete evidence/reason. Reconcile the final diff against applicable team rules and the user's dated preferences, ingrained learnings, prior review knowledge and misses. Do not substitute a generic best-practices judgment. Run `{bin}/wf final-verify --repo <worktree> --manifest <manifest.json> --output <new directory outside worktree>`, then pass with its receipt.json. Commands must be check-only; failures or edits during verification block. Fixes rerun checks and affected review coverage within the existing two-pass limit; if that budget is exhausted, ask rather than add a review loop. Passing evidence binds source content and rule files; later wf passes recheck freshness and return stale runs here. Any exception requires explicit human acceptance through the existing auditable override, and must be disclosed with skipped/failed checks in the handoff. Never invent an approval. This verifies local implementation only; publishing/production approvals and the loop engine's own gates remain separate. Old frozen runs are not retrofitted.",
+      "gate": true,
+      "evidence": "final-verification",
+      "est_min": {
+        "T2": 5,
+        "T3": 10
+      }
+    },
+    {
+      "id": "pr",
+      "do": "Ask before anything leaves the machine. Draft the PR title and description in the team's format (`{bin}/wf config` → `team_rules`), saying how much was AI-written and what was checked by hand. The test plan states the real-client run from the test phase (what was called, what came back) or, if it did not run, an unticked item with the reason. Carry the `team_checklist` file's open items into the description, and re-walk the checklist before marking the PR ready, since review rounds change the diff. Name the reviewer the team would pick for these paths and pre-answer what they usually ask (`{bin}/wf config` → `reviewer_profiles`). Then STOP and ask what the approval covers: (a) one push of a draft PR, or (b) that plus the bot reviewer's fix loop, which pushes again on every round (`{bin}/wf config` → `external_reviewers`). Never mark ready, merge, comment, or reply to humans without approval; the bot reviews every push on its own, so never post a comment to re-trigger it. Anything a bot or human reviewer catches that the judge missed goes in the misses log. No PR wanted: pass with a note.",
+      "gate": false,
+      "human": true,
+      "est_min": {
+        "T1": 10,
+        "T2": 15,
+        "T3": 20
+      }
+    },
+    {
+      "id": "report",
+      "do": "Report and STOP. Never push, open a PR, or force-push without explicit approval. If risk is high, name which hunks a human must read and why. Include the tier, estimate vs actual (`{bin}/wf status`), escalated findings, any gate overrides and the whiteboard url.",
+      "gate": false,
+      "est_min": {
+        "T1": 2,
+        "T2": 3,
+        "T3": 5
+      }
+    }
+  ],
+  "on_exhausted": "Stop and escalate with the failing output and what you tried. Do not raise the iteration budget to make a red gate go green - a budget hit is a signal, not an obstacle."
+}

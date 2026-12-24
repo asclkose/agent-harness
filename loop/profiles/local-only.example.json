@@ -1,0 +1,6 @@
+{
+  "_comment": "No cloud at all: nothing is a sandbox; every cloud write needs HARNESS_ALLOW_PROD=1. Safest default for a pure library/CLI project.",
+  "extra_prod": [],
+  "hard_prod": [],
+  "sandbox_allow": []
+}

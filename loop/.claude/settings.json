@@ -1,0 +1,27 @@
+{
+  "$comment": "Agentic Dev Harness hooks. If you run Claude Code from THIS directory, $CLAUDE_PROJECT_DIR resolves here. If the harness lives elsewhere, set HARNESS_HOME and replace $CLAUDE_PROJECT_DIR with the absolute harness path (the hook scripts also self-resolve HARNESS_HOME from their own location, so they find runs/ either way).",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/hooks/stop_gate.py\"" }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/hooks/guard_writes.py\"" }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR/hooks/inject_grounding.sh\"" }
+        ]
+      }
+    ]
+  }
+}

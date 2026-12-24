@@ -1,0 +1,15 @@
+{
+  "_comment": "Terraform: apply/destroy only against dev/staging. Prod signals anchored to mutating subcommands so `plan`/`show`/`output` against prod still work.",
+  "extra_prod": [
+    "terraform\\s+(apply|destroy|import|taint)\\b[^\\n]*-var-file[=\\s]+\\S*prod",
+    "terraform\\s+workspace\\s+select\\s+\\S*prod"
+  ],
+  "hard_prod": [
+    "-var-file[=\\s]+\\S*prod",
+    "-chdir[=\\s]+\\S*prod"
+  ],
+  "sandbox_allow": [
+    "-var-file[=\\s]+\\S*(dev|staging)",
+    "-chdir[=\\s]+\\S*(dev|staging)"
+  ]
+}

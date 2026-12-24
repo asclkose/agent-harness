@@ -1,0 +1,76 @@
+{
+  "name": "judge",
+  "description": "LLM-as-judge review of code that already exists. Loops a fresh-context adversarial reviewer a fixed number of times.",
+  "when": "'review this', 'is this code good', 'check for errors', or after any change you did not watch being made, for code in THIS workspace. For someone else's GitHub PR use `pr-review`. Works on a diff, a branch, or a directory.",
+  "writes_code": false,
+  "tiers": [
+    "T1",
+    "T2",
+    "T3"
+  ],
+  "default_tier": "T2",
+  "phases": [
+    {
+      "id": "scope",
+      "do": "Determine exactly what is under review (diff, branch range, or paths) and state the intent the code is supposed to satisfy. A judge with no stated intent grades style instead of correctness.",
+      "gate": false,
+      "est_min": {
+        "T1": 3,
+        "T2": 5,
+        "T3": 5
+      }
+    },
+    {
+      "id": "judge",
+      "do": "At most 2 passes at every tier. Pass 1 is three reviewers in parallel, each in a FRESH context, dispatched in ONE message as three Agent calls (their definitions pin Opus 5.5 at medium effort): `review-happy-path` (does it do what the intent says for normal input), `review-edge-cases` (valid but unusual input and states) and `review-chaos` (runs the changed code with malformed, hostile and random input to break it; never edits project files). Give each the diff, the intent, the worktree path, the test command and the checklist with resolved file paths, since a read-only reviewer cannot run `{bin}/wf config`: the workspace reviewer checklist (`reviewer_traps`), the knowledge-base and misses-log entries for the touched paths, and the codebase-map `impact` output. Merge their findings into one findings JSON (dedupe; keep `found_by`; list every reviewer that ran in a top-level `reviewers` array, even one that found nothing). Then triage every finding on two questions before touching code: is it TRUE (dispatch `review-verifier` to reproduce any finding that is reasoned rather than observed, or disputed), and is it IN SCOPE (the ticket's title and description, or the stated intent)? True and in scope: fix it. True but out of scope: status `wontfix` with reason 'follow-up', and add it to the project's follow-up list. Not true: status `rejected` with what the verifier observed. Ambiguous or product-affecting: status `escalated`, for the human. Pass 2, only if pass 1 left findings above `low`: ONE fresh `review-judge` on the fixed diff; never reuse a context that fixed something. Enforce read-only by tool allowlist, not by instruction - a reviewer that can edit will fix-and-pass (`review-chaos` runs code but never edits project files). Reviewers return typed findings {severity, file:line, claim, evidence, found_by}, never a prose verdict. A clean pass goes straight to `{bin}/wf pass --evidence <its findings.json>`. Only a pass that did NOT meet the `until` condition is recorded with `{bin}/wf iterate --evidence <findings.json>`, after which you fix and run the next pass; the budget counts those failed passes.",
+      "loop": {
+        "max_iterations": {
+          "T1": 2,
+          "T2": 2,
+          "T3": 2
+        },
+        "until": "a pass returns zero findings above `low`"
+      },
+      "fresh_context": true,
+      "gate": true,
+      "evidence": "findings-clean",
+      "est_min": {
+        "T1": 10,
+        "T2": 20,
+        "T3": 30
+      }
+    },
+    {
+      "id": "triage",
+      "do": "Split findings: unambiguous defects (wrong operator, missing null check, off-by-one, unhandled error, dead code) may be auto-fixed and recorded with why and confidence. Anything ambiguous or product-affecting is ESCALATED, not decided.",
+      "gate": false,
+      "est_min": {
+        "T1": 3,
+        "T2": 5,
+        "T3": 10
+      }
+    },
+    {
+      "id": "log",
+      "gate": true,
+      "do": "Record what the judge found across all passes. `{bin}/activity log --kind eval --scope <area> --summary \"<n findings, n auto-fixed, n escalated>\" --why \"<what was under review and its intent>\" --how \"<passes run and what each found>\" --verify \"<final pass result>\"`. A recurring class of finding is a learning - run `retro`. Finish with `{bin}/activity views`.",
+      "est_min": {
+        "T1": 3,
+        "T2": 3,
+        "T3": 3
+      },
+      "evidence": "any"
+    },
+    {
+      "id": "report",
+      "do": "Report per-pass findings including the passes that found nothing, what was auto-fixed, what was escalated, and what the judge did not examine.",
+      "gate": false,
+      "est_min": {
+        "T1": 2,
+        "T2": 2,
+        "T3": 3
+      }
+    }
+  ],
+  "on_exhausted": "Three passes still finding real problems means the change is not converging. Stop, report every finding, and hand it to the human. Do not raise the budget."
+}
